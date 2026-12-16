@@ -1,5 +1,6 @@
-import gzip
 import json
+import sys
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -22,7 +23,61 @@ SECOND_FREQ_MAP = {
 
 
 # ----------------------------------------------------------------------
-# 2. Symbol helpers
+# 2. Terminal progress helpers (no external deps)
+# ----------------------------------------------------------------------
+class Spinner:
+    """A simple terminal spinner that runs in a background thread."""
+
+    FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+    def __init__(self, message: str = "Working..."):
+        self.message = message
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._spin, daemon=True)
+
+    def _spin(self):
+        i = 0
+        while not self._stop.is_set():
+            frame = self.FRAMES[i % len(self.FRAMES)]
+            sys.stdout.write(f"\r{frame} {self.message}")
+            sys.stdout.flush()
+            i += 1
+            time.sleep(0.08)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._stop.set()
+        self._thread.join()
+        # Clear the spinner line
+        sys.stdout.write("\r" + " " * (len(self.message) + 4) + "\r")
+        sys.stdout.flush()
+
+
+def progress_bar(current: int, total: int, label: str = "", width: int = 30) -> str:
+    """Return a one-line progress bar string."""
+    if total <= 0:
+        return f"{label} 0/0"
+    pct = min(current / total, 1.0)
+    filled = int(width * pct)
+    bar = "█" * filled + "░" * (width - filled)
+    return f"{label} [{bar}] {pct * 100:5.1f}% ({current:,}/{total:,})"
+
+
+def print_progress(current: int, total: int, label: str = "") -> None:
+    sys.stdout.write("\r" + progress_bar(current, total, label))
+    sys.stdout.flush()
+
+
+def clear_line() -> None:
+    sys.stdout.write("\r" + " " * 100 + "\r")
+    sys.stdout.flush()
+
+
+# ----------------------------------------------------------------------
+# 3. Symbol helpers
 # ----------------------------------------------------------------------
 def validate_and_enable_symbol(symbol: str) -> bool:
     info = mt5.symbol_info(symbol)
@@ -42,17 +97,20 @@ def validate_and_enable_symbol(symbol: str) -> bool:
 
 
 # ----------------------------------------------------------------------
-# 3. Tick fetching with retry / sync logic
+# 4. Tick fetching with retry / sync logic
 # ----------------------------------------------------------------------
 def fetch_ticks(symbol: str, start: datetime, end: datetime,
                 max_retries: int = 8, wait_seconds: int = 3) -> pd.DataFrame:
     ticks = None
     for attempt in range(1, max_retries + 1):
-        ticks = mt5.copy_ticks_range(symbol, start, end, mt5.COPY_TICKS_ALL)
-        err = mt5.last_error()
+        with Spinner(f"Fetching ticks (attempt {attempt}/{max_retries})..."):
+            ticks = mt5.copy_ticks_range(symbol, start, end, mt5.COPY_TICKS_ALL)
+            err = mt5.last_error()
+
         if ticks is not None and len(ticks) > 0:
             print(f"✅ Received {len(ticks):,} ticks on attempt {attempt}.")
             break
+
         print(f"⏳ Attempt {attempt}/{max_retries}: 0 ticks (last_error={err}). "
               f"Waiting {wait_seconds}s...")
         time.sleep(wait_seconds)
@@ -68,7 +126,7 @@ def fetch_ticks(symbol: str, start: datetime, end: datetime,
 
 
 # ----------------------------------------------------------------------
-# 4. Build second-level OHLCV candles
+# 5. Build second-level OHLCV candles (with progress)
 # ----------------------------------------------------------------------
 def build_second_ohlcv(df_ticks: pd.DataFrame, freq: str,
                        price_source: str = "bid") -> pd.DataFrame:
@@ -82,20 +140,21 @@ def build_second_ohlcv(df_ticks: pd.DataFrame, freq: str,
     if series.empty:
         raise RuntimeError(f"Price column '{price_source}' is empty.")
 
-    ohlc = series.resample(freq).ohlc()
-    ohlc["volume"] = series.resample(freq).count()
-    ohlc = ohlc[ohlc["volume"] > 0]
-    ohlc.dropna(inplace=True)
-    ohlc.reset_index(inplace=True)
+    with Spinner(f"Resampling {len(series):,} ticks → {freq} candles..."):
+        ohlc = series.resample(freq).ohlc()
+        ohlc["volume"] = series.resample(freq).count()
+        ohlc = ohlc[ohlc["volume"] > 0]
+        ohlc.dropna(inplace=True)
+        ohlc.reset_index(inplace=True)
+
     return ohlc
 
 
 # ----------------------------------------------------------------------
-# 5. Compact array conversion:  [[ts, o, h, l, c, v], ...]
+# 6. Compact array conversion
 # ----------------------------------------------------------------------
 def ohlcv_to_compact_arrays(df: pd.DataFrame, digits: int) -> list:
     d = df.copy()
-    # epoch seconds as int
     ts = (d["time"].astype("int64") // 1_000_000_000).astype(int).tolist()
     o = d["open"].round(digits).tolist()
     h = d["high"].round(digits).tolist()
@@ -106,7 +165,18 @@ def ohlcv_to_compact_arrays(df: pd.DataFrame, digits: int) -> list:
 
 
 # ----------------------------------------------------------------------
-# 6. Main
+# 7. Export with progress
+# ----------------------------------------------------------------------
+def export_json(export: dict, filename: str) -> Path:
+    path = Path(filename)
+    with Spinner(f"Writing {filename}..."):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(export, f, separators=(",", ":"), ensure_ascii=False)
+    return path
+
+
+# ----------------------------------------------------------------------
+# 8. Main
 # ----------------------------------------------------------------------
 def main():
     if not mt5.initialize():
@@ -132,9 +202,6 @@ def main():
         if start_dt >= end_dt:
             raise ValueError("Start date must be earlier than end date.")
 
-        gz_input = input("Also save .json.gz? [y/N]: ").strip().lower()
-        use_gzip = gz_input == "y"
-
         print(f"\n📅 Range: {start_dt}  ->  {end_dt}")
 
         if not validate_and_enable_symbol(symbol):
@@ -143,18 +210,22 @@ def main():
         info = mt5.symbol_info(symbol)
         digits = info.digits if info else 2
 
+        # --- Fetch ticks ---
         print(f"\n⏳ Fetching ticks for '{symbol}'...")
+        t0 = time.time()
         df_ticks = fetch_ticks(symbol, start_dt, end_dt)
-        print(f"   → {len(df_ticks):,} ticks received")
+        print(f"   → {len(df_ticks):,} ticks received in {time.time() - t0:.1f}s")
         print(f"   → First tick: {df_ticks['time'].min()}")
         print(f"   → Last  tick: {df_ticks['time'].max()}")
 
+        # --- Build candles ---
         freq = SECOND_FREQ_MAP[tf_input]
         print(f"\n⏳ Building {tf_input} candles...")
+        t0 = time.time()
         df_ohlcv = build_second_ohlcv(df_ticks, freq)
-        print(f"   → {len(df_ohlcv):,} candles built")
+        print(f"   → {len(df_ohlcv):,} candles built in {time.time() - t0:.1f}s")
 
-        # ---------- COMPACT OUTPUT ----------
+        # --- Build export payload ---
         export = {
             "schema": "ohlcv_array_v1",
             "symbol": symbol,
@@ -171,24 +242,18 @@ def main():
             "data": ohlcv_to_compact_arrays(df_ohlcv, digits),
         }
 
+        # --- Export with progress ---
         filename = f"{symbol}_{tf_input}.json"
-        # separators=(',', ':') -> minified (no spaces, no indent)
-        with open(filename, "w", encoding="utf-8") as f:
-            json.dump(export, f, separators=(",", ":"), ensure_ascii=False)
+        print(f"\n⏳ Exporting JSON...")
+        t0 = time.time()
+        path = export_json(export, filename)
+        size_kb = path.stat().st_size / 1024
+        print(f"✅ Saved: {path.resolve()}")
+        print(f"   Size: {size_kb:,.1f} KB  |  time: {time.time() - t0:.2f}s")
+        print(f"   Candles: {len(df_ohlcv):,}  |  Ticks: {len(df_ticks):,}")
 
-        size_kb = Path(filename).stat().st_size / 1024
-        print(f"\n✅ Saved (minified): {Path(filename).resolve()}")
-        print(f"   Size: {size_kb:,.1f} KB")
-
-        if use_gzip:
-            gz_name = filename + ".gz"
-            with gzip.open(gz_name, "wt", encoding="utf-8") as f:
-                json.dump(export, f, separators=(",", ":"), ensure_ascii=False)
-            gz_kb = Path(gz_name).stat().st_size / 1024
-            print(f"✅ Saved (gzipped):  {Path(gz_name).resolve()}")
-            print(f"   Size: {gz_kb:,.1f} KB  "
-                  f"(compression: {100 * gz_kb / size_kb:.1f}%)")
-
+    except KeyboardInterrupt:
+        print("\n⚠️ Cancelled by user.")
     except Exception as e:
         print(f"\n❌ ERROR: {e}")
     finally:
