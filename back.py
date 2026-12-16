@@ -1,3 +1,4 @@
+import gzip
 import json
 import sys
 import threading
@@ -51,29 +52,17 @@ class Spinner:
     def __exit__(self, exc_type, exc, tb):
         self._stop.set()
         self._thread.join()
-        # Clear the spinner line
         sys.stdout.write("\r" + " " * (len(self.message) + 4) + "\r")
         sys.stdout.flush()
 
 
 def progress_bar(current: int, total: int, label: str = "", width: int = 30) -> str:
-    """Return a one-line progress bar string."""
     if total <= 0:
         return f"{label} 0/0"
     pct = min(current / total, 1.0)
     filled = int(width * pct)
     bar = "█" * filled + "░" * (width - filled)
     return f"{label} [{bar}] {pct * 100:5.1f}% ({current:,}/{total:,})"
-
-
-def print_progress(current: int, total: int, label: str = "") -> None:
-    sys.stdout.write("\r" + progress_bar(current, total, label))
-    sys.stdout.flush()
-
-
-def clear_line() -> None:
-    sys.stdout.write("\r" + " " * 100 + "\r")
-    sys.stdout.flush()
 
 
 # ----------------------------------------------------------------------
@@ -165,12 +154,20 @@ def ohlcv_to_compact_arrays(df: pd.DataFrame, digits: int) -> list:
 
 
 # ----------------------------------------------------------------------
-# 7. Export with progress
+# 7. Export helpers (JSON + optional gzip)
 # ----------------------------------------------------------------------
 def export_json(export: dict, filename: str) -> Path:
     path = Path(filename)
     with Spinner(f"Writing {filename}..."):
         with open(path, "w", encoding="utf-8") as f:
+            json.dump(export, f, separators=(",", ":"), ensure_ascii=False)
+    return path
+
+
+def export_json_gz(export: dict, filename: str) -> Path:
+    path = Path(filename)
+    with Spinner(f"Writing {filename}..."):
+        with gzip.open(path, "wt", encoding="utf-8") as f:
             json.dump(export, f, separators=(",", ":"), ensure_ascii=False)
     return path
 
@@ -201,6 +198,9 @@ def main():
         )
         if start_dt >= end_dt:
             raise ValueError("Start date must be earlier than end date.")
+
+        gz_input = input("Also save .json.gz? [y/N]: ").strip().lower()
+        use_gzip = gz_input == "y"
 
         print(f"\n📅 Range: {start_dt}  ->  {end_dt}")
 
@@ -242,7 +242,7 @@ def main():
             "data": ohlcv_to_compact_arrays(df_ohlcv, digits),
         }
 
-        # --- Export with progress ---
+        # --- Export JSON ---
         filename = f"{symbol}_{tf_input}.json"
         print(f"\n⏳ Exporting JSON...")
         t0 = time.time()
@@ -251,6 +251,17 @@ def main():
         print(f"✅ Saved: {path.resolve()}")
         print(f"   Size: {size_kb:,.1f} KB  |  time: {time.time() - t0:.2f}s")
         print(f"   Candles: {len(df_ohlcv):,}  |  Ticks: {len(df_ticks):,}")
+
+        # --- Export gzip (optional) ---
+        if use_gzip:
+            gz_name = filename + ".gz"
+            print(f"\n⏳ Exporting gzip...")
+            t0 = time.time()
+            gz_path = export_json_gz(export, gz_name)
+            gz_kb = gz_path.stat().st_size / 1024
+            print(f"✅ Saved: {gz_path.resolve()}")
+            print(f"   Size: {gz_kb:,.1f} KB  |  time: {time.time() - t0:.2f}s")
+            print(f"   Compression: {100 * gz_kb / size_kb:.1f}% of JSON")
 
     except KeyboardInterrupt:
         print("\n⚠️ Cancelled by user.")
