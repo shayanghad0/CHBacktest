@@ -319,13 +319,25 @@ export function useBacktest(chartRef: React.RefObject<ChartHandle | null>): Back
   }
 
   /** Rebuild the whole visible chart from the prefix [0, cursor) — used on tf change / seek / start. */
+  const pendingBarsRef = React.useRef<Candle[] | null>(null)
   const rebuildChart = React.useCallback(() => {
     const e = engRef.current
     if (!e || !startedRef.current) return
     const bars = aggregatePrefix(e.rows, e.start, e.tf, e.cursor)
     e.bar = bars.length ? { ...bars[bars.length - 1] } : null
-    chartRef.current?.setBars(bars)
+    if (chartRef.current) chartRef.current.setBars(bars)
+    else pendingBarsRef.current = bars // chart still mounting (workspace loading screen)
   }, [chartRef])
+
+  // Flush bars captured before the chart handle existed (full page reload:
+  // resume runs while TradingChart is not yet mounted).
+  React.useEffect(() => {
+    const pending = pendingBarsRef.current
+    if (pending && chartRef.current) {
+      pendingBarsRef.current = null
+      chartRef.current.setBars(pending)
+    }
+  })
 
   function markFinished(e: Engine): boolean {
     if (e.cursor >= e.total && !e.finished) {

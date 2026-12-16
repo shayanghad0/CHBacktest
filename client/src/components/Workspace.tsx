@@ -141,6 +141,7 @@ export function Workspace({
             tfLabel={bt.tfLabel}
             secondsVisible={bt.tf < 60}
             theme={theme}
+            sessionId={sessionId}
           />
           <Toasts toasts={snap.toasts} />
           {snap.finished && snap.positions.length === 0 ? (
