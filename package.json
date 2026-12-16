@@ -13,7 +13,8 @@
     "test:ui": "node browser-test.mjs",
     "test:theme": "node theme-test.mjs",
     "test:fps": "node fps-test.mjs",
-    "test:routes": "node routes-test.mjs"
+    "test:routes": "node routes-test.mjs",
+    "test:chart": "node chart-test.mjs"
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.2.0",
