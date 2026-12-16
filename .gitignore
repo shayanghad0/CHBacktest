@@ -1,7 +1,9 @@
 node_modules
-package.lock.json
+package-lock.json
 .env
-.json
-.json.gz
+XAUUSD*.json
+XAUUSD*.json.gz
 dist
 screenshots
+back.py
+ui-master.md
