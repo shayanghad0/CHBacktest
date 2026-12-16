@@ -1,0 +1,136 @@
+@import "tailwindcss";
+
+/* class-based dark mode (html.dark) */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
+    "Noto Sans", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* tremor tokens used by badge-delta.tsx */
+  --color-tremor-background: #ffffff;
+  --color-tremor-background-subtle: #f3f4f6;
+  --color-tremor-content-emphasis: #374151;
+  --color-dark-tremor-background: #111827;
+  --color-dark-tremor-background-subtle: #1f2937;
+  --color-dark-tremor-content-emphasis: #d1d5db;
+  --radius-tremor-small: 0.375rem;
+  --radius-tremor-default: 0.5rem;
+  --text-tremor-label: 0.75rem;
+}
+
+@layer base {
+  :root {
+    --tremor-ring: 229 231 235;
+    --dark-tremor-ring: 31 41 55;
+  }
+
+  .dark {
+    --tremor-ring: 31 41 55;
+    --dark-tremor-ring: 229 231 235;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background-color: #ffffff;
+    color: #18181b;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overscroll-behavior: none;
+  }
+
+  .dark body {
+    background-color: #09090b;
+    color: #f4f4f5;
+  }
+
+  input[type="number"]::-webkit-outer-spin-button,
+  input[type="number"]::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  input[type="number"] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+}
+
+/* --- scrollbars ----------------------------------------------------------- */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #52525b transparent;
+}
+.dark * {
+  scrollbar-color: #3f3f46 transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: #a1a1aa;
+  border-radius: 4px;
+}
+.dark *::-webkit-scrollbar-thumb {
+  background: #3f3f46;
+}
+
+/* --- replay progress slider ----------------------------------------------- */
+.ff-slider {
+  accent-color: #10b981;
+  height: 4px;
+  cursor: pointer;
+}
+.ff-slider:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* --- spotlight card glow (spotlight-card.tsx) ------------------------------ */
+.spotlight-glow {
+  background: radial-gradient(
+    340px circle at var(--sx, 50%) var(--sy, 50%),
+    hsl(var(--sh, 210) 90% 55% / 0.16),
+    transparent 65%
+  );
+}
+
+/* --- landing background paths: one GPU-composited opacity fade (no JS) ---- */
+.ff-paths {
+  animation: ff-path-fade 9s ease-in-out infinite alternate;
+  will-change: opacity;
+}
+@keyframes ff-path-fade {
+  from {
+    opacity: 0.55;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* --- subtle animated gradient text for the landing title ------------------ */
+@keyframes ff-shimmer {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 200% 50%;
+  }
+}
+.ff-shimmer {
+  background-size: 200% auto;
+  animation: ff-shimmer 6s linear infinite;
+}
