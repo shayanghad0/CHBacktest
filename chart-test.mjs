@@ -1,7 +1,9 @@
 // E2E test for the TradingView-style chart tools:
-//   drawing tools (trend / hline) + undo, indicator toggles (SMA / RSI panes),
-//   chart type switch, price-scale mode, screenshot button, per-session persistence,
-//   overlay sync when the price scale is zoomed/dragged
+//   drawing tools (trend / hline / cross / ellipse / brush / measure / position /
+//   alert) + undo/redo, indicator toggles (SMA / RSI / ATR / VWAP / SuperTrend /
+//   Stoch), chart type switch incl. Heikin Ashi, price-scale mode, screenshot
+//   button, per-session persistence, overlay sync when the price scale is
+//   zoomed/dragged, magnet / session bands / volume profile / object tree / hotkeys
 import fs from 'node:fs'
 
 const DEBUG_PORT = 9222
@@ -74,6 +76,22 @@ const clickTitle = (title) =>
   evaluate(`(() => { const el = [...document.querySelectorAll('button')].find(b => b.title === ${JSON.stringify(title)}); if (el) { el.click(); return true } return false })()`)
 const shapeLines = () => evaluate(`document.querySelectorAll('svg.pointer-events-none line').length`)
 const overlaySvg = () => `document.querySelector('svg.pointer-events-none')`
+
+/** Single pointer press→release at a fractional position on the chart. */
+const clickChartAt = (fx, fy) =>
+  evaluate(`(() => {
+    const root = document.querySelector('canvas')?.parentElement?.parentElement
+    if (!root) return false
+    const r = root.getBoundingClientRect()
+    const x = r.left + r.width * ${fx}, y = r.top + r.height * ${fy}
+    const ev = (type) => new PointerEvent(type, { clientX: x, clientY: y, pointerId: 1, isPrimary: true, bubbles: true, cancelable: true, button: 0 })
+    ;(document.elementFromPoint(x, y) || root).dispatchEvent(ev('pointerdown'))
+    window.dispatchEvent(ev('pointerup'))
+    return true
+  })()`)
+
+const keydown = (key, opts = {}) =>
+  evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true, cancelable: true, ...${JSON.stringify(opts)} })); true`)
 
 /** Dispatch a synthetic pointer press→move→drag→release across the chart. */
 const dragOnChart = (fx1, fy1, fx2, fy2) =>
@@ -276,6 +294,153 @@ try {
   await clickTitle('Clear all drawings')
   await sleep(400)
   check('clear all removes drawings', (await shapeLines()) === 0)
+
+  // 11. TradingView feature batch: Heikin Ashi, new tools, toggles, indicators,
+  //     object tree, hotkeys
+  await clickTitle('Chart type')
+  await sleep(150)
+  await clickText('button', 'Heikin Ashi')
+  await sleep(800)
+  const persistedType = await evaluate(`(() => {
+    const k = Object.keys(localStorage).find(k => k.startsWith('xauusd-chart-objects-v1'))
+    return k ? JSON.parse(localStorage.getItem(k)).chartType : null
+  })()`)
+  check(`Heikin Ashi chart type active (${persistedType})`, persistedType === 'heikinashi')
+  await shot('chart-9-heikinashi')
+
+  // cross line = one-point tool
+  await clickTitle('Cross line')
+  await clickChartAt(0.5, 0.45)
+  await sleep(300)
+  const crossLines = await shapeLines()
+  check(`cross line drawn with one click (lines: ${crossLines})`, crossLines >= 2)
+  await keydown('z', { ctrlKey: true })
+  await sleep(300)
+  check('undo removes cross line', (await shapeLines()) === 0)
+  await keydown('y', { ctrlKey: true })
+  await sleep(300)
+  check('redo restores cross line (Ctrl+Y)', (await shapeLines()) >= 2)
+
+  // ellipse (2-point)
+  await clickTitle('Ellipse')
+  await dragOnChart(0.3, 0.5, 0.5, 0.35)
+  await sleep(300)
+  check('ellipse drawn', await evaluate(`document.querySelectorAll('svg.pointer-events-none ellipse').length >= 1`))
+
+  // brush (freehand)
+  await clickTitle('Brush')
+  await dragOnChart(0.55, 0.6, 0.75, 0.45)
+  await sleep(300)
+  check('brush stroke drawn', await evaluate(`document.querySelectorAll('svg.pointer-events-none path').length >= 1`))
+
+  // measure tool
+  await clickTitle('Measure')
+  await dragOnChart(0.2, 0.3, 0.4, 0.5)
+  await sleep(300)
+  check('measure shows bars + percent', await evaluate(`document.body.textContent.includes('bars') && document.body.textContent.includes('%')`))
+
+  // long position (entry + opposite → RR 1:2 zones)
+  await clickTitle('Long position')
+  await dragOnChart(0.6, 0.4, 0.75, 0.55)
+  await sleep(300)
+  check('long position shows R:R zones', await evaluate(`document.body.textContent.includes('R:R 1:2') && document.body.textContent.includes('TP ') && document.body.textContent.includes('SL ')`))
+
+  // price alert (one-point tool)
+  await clickTitle('Price alert')
+  await clickChartAt(0.5, 0.25)
+  await sleep(300)
+  check('price alert line drawn', await evaluate(`document.body.textContent.includes('Alert ')`))
+
+  // new indicators: ATR / VWAP / SuperTrend / Stochastic
+  await clickTitle('Indicators')
+  await sleep(250)
+  for (const label of ['ATR 14', 'VWAP', 'SuperTrend 10 3', 'Stoch 14 3 3']) {
+    await clickText('button', label)
+    await sleep(300)
+  }
+  await clickTitle('Indicators')
+  await sleep(400)
+  const chipsOk =
+    (await evaluate(`document.body.textContent.includes('ATR 14')`)) &&
+    (await evaluate(`document.body.textContent.includes('VWAP')`)) &&
+    (await evaluate(`document.body.textContent.includes('SuperTrend 10 3')`)) &&
+    (await evaluate(`document.body.textContent.includes('Stoch 14 3 3')`))
+  check('ATR / VWAP / SuperTrend / Stoch toggled on', chipsOk)
+
+  // feature toggles: magnet, session bands, volume profile
+  await clickTitle('Magnet — snap drawings to OHLC')
+  await sleep(200)
+  check('magnet toggle activated', await evaluate(`[...document.querySelectorAll('button')].find(b => b.title.startsWith('Magnet'))?.getAttribute('aria-pressed') === 'true'`))
+  // seek forward past midnight (dataset starts 20:30 UTC, so the initial view
+  // sits entirely inside the New York session) — with bars spanning 20:30 →
+  // 01:00 both the NY and Asia bands must render after fit
+  const seekOk = await evaluate(`(() => {
+    const el = document.querySelector('input[type=range][aria-label="Replay position"]')
+    if (!el || el.disabled) return false
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+    setter.call(el, '16200')
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+    return true
+  })()`)
+  await sleep(800)
+  check(`replay seeked past midnight (${seekOk})`, seekOk === true)
+  // fit the whole series so several sessions (Asia / London / NY) are on screen
+  await clickTitle('Fit chart content')
+  await sleep(600)
+  await clickTitle('Session bands (Asia / London / New York)')
+  await sleep(500)
+  check('session bands toggle activated', await evaluate(`[...document.querySelectorAll('button')].find(b => b.title.startsWith('Session bands'))?.getAttribute('aria-pressed') === 'true'`))
+  const bandFills = await evaluate(`(() => {
+    const fills = [...document.querySelectorAll('svg.pointer-events-none rect')].map(r => r.getAttribute('fill') || '')
+    const session = f => f.startsWith('rgba(99,102,241') || f.startsWith('rgba(59,130,246') || f.startsWith('rgba(16,185,129')
+    return [...new Set(fills.filter(session))]
+  })()`)
+  check(`session bands rendered (${bandFills.length} distinct sessions)`, Array.isArray(bandFills) && bandFills.length >= 2)
+  await clickTitle('Volume profile (visible range)')
+  await sleep(400)
+  check('volume profile toggle activated', await evaluate(`[...document.querySelectorAll('button')].find(b => b.title.startsWith('Volume profile'))?.getAttribute('aria-pressed') === 'true'`))
+  check('volume profile bars rendered', await evaluate(`document.querySelectorAll('svg.pointer-events-none rect[fill="rgba(41,98,255,0.22)"]').length > 0`))
+  await shot('chart-10-features')
+
+  // object tree panel
+  await clickTitle('Object tree')
+  await sleep(300)
+  const treeOk =
+    (await evaluate(`document.body.textContent.includes('Object tree')`)) &&
+    (await evaluate(`document.body.textContent.includes('Drawings (')`)) &&
+    (await evaluate(`document.body.textContent.includes('Indicators')`))
+  check('object tree panel lists objects', treeOk)
+  await shot('chart-11-object-tree')
+  await clickTitle('Object tree')
+  await sleep(200)
+
+  // templates menu (empty state — saving prompts, which headless cannot answer)
+  await clickTitle('Templates')
+  await sleep(250)
+  check('templates menu opens', await evaluate(`document.body.textContent.includes('No templates yet')`))
+  await clickTitle('Templates')
+  await sleep(150)
+
+  // hotkeys: h → horizontal line tool, v → cursor
+  await keydown('h')
+  await sleep(150)
+  check('hotkey h activates Horizontal line', await evaluate(`[...document.querySelectorAll('button')].find(b => b.title === 'Horizontal line')?.getAttribute('aria-pressed') === 'true'`))
+  await keydown('v')
+  await sleep(150)
+  check('hotkey v returns to Cursor', await evaluate(`[...document.querySelectorAll('button')].find(b => b.title.startsWith('Cursor'))?.getAttribute('aria-pressed') === 'true'`))
+
+  // toggles persisted per session
+  await sleep(700)
+  const persistedToggles = await evaluate(`(() => {
+    const k = Object.keys(localStorage).find(k => k.startsWith('xauusd-chart-objects-v1'))
+    if (!k) return null
+    const o = JSON.parse(localStorage.getItem(k))
+    return { magnet: o.magnet, sessions: o.sessions, vprofile: o.vprofile }
+  })()`)
+  check(`feature toggles persisted (${JSON.stringify(persistedToggles)})`,
+    Boolean(persistedToggles) && persistedToggles.magnet === true &&
+    persistedToggles.sessions === true && persistedToggles.vprofile === true)
 
   check('no runtime errors', errors.length === 0)
 } catch (e) {
