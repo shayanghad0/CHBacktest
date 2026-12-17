@@ -205,6 +205,11 @@ function compactVolume(v: number): string {
   return String(v)
 }
 
+/** `YYYY-MM-DD HH:MM:SS` from epoch seconds (UTC, matching the chart axis). */
+function fmtStamp(t: number): string {
+  return Number.isFinite(t) && t > 0 ? new Date(t * 1000).toISOString().replace('T', ' ').slice(0, 19) : '—'
+}
+
 /** Binary search for the bar at an exact time (legend lookup). */
 function findBar(bars: Candle[], time: number): Candle | null {
   let lo = 0
@@ -1104,6 +1109,26 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       setDrawings((prev) => prev.map((d) => (d.id === id ? { ...d, hidden: !d.hidden } : d)))
     }, [])
 
+    /** Apply a property-bar edit (color / width / lock) to one drawing. */
+    const patchDrawing = React.useCallback((id: string, patch: Partial<Drawing>) => {
+      setDrawings((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch } : d)))
+    }, [])
+
+    /** Duplicate the selected drawing in place (TradingView clone). */
+    const cloneSelected = React.useCallback(() => {
+      const src = drawingsRef.current.find((d) => d.id === selectedRef.current)
+      if (!src) return
+      clearRedo()
+      const copy: Drawing = {
+        ...src,
+        id: newDrawingId(),
+        points: src.points.map((p) => ({ ...p })),
+        locked: false,
+      }
+      pushDrawing(copy)
+      setSelectedId(copy.id)
+    }, [clearRedo, pushDrawing])
+
     const findHit = React.useCallback(
       (x: number, y: number, geom: Geom): Drawing | null => {
         const list = drawingsRef.current
@@ -1184,11 +1209,14 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         e.preventDefault()
         e.stopPropagation()
         setSelectedId(hit.id)
-        dragRef.current = {
-          id: hit.id,
-          sx: x,
-          sy: y,
-          orig: hit.points.map((p) => ({ ...p })),
+        // locked drawings select but never drag (TradingView lock behavior)
+        if (!hit.locked) {
+          dragRef.current = {
+            id: hit.id,
+            sx: x,
+            sy: y,
+            orig: hit.points.map((p) => ({ ...p })),
+          }
         }
       } else {
         setSelectedId(null)
@@ -1535,6 +1563,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     const changePct = legend && legend.open ? change / legend.open : 0
     const activeIds = ALL_INDICATORS.filter((id) => indicators[id])
     const hasSelection = !!selectedId && drawings.some((d) => d.id === selectedId)
+    const selectedDrawing = selectedId ? (drawings.find((d) => d.id === selectedId) ?? null) : null
 
     const handles = (pts: XY[], d: Drawing) =>
       selectedId === d.id
@@ -1658,7 +1687,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       const dash = isDraft ? { strokeDasharray: '6 4' } : {}
       const stroke = {
         stroke: d.color,
-        strokeWidth: 2,
+        strokeWidth: d.width ?? 2,
         fill: 'none',
         strokeLinecap: 'round' as const,
         strokeLinejoin: 'round' as const,
@@ -1861,7 +1890,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
                 x2={p1.x}
                 y2={p1.y}
                 stroke={d.color}
-                strokeWidth={2}
+                strokeWidth={d.width ?? 2}
                 strokeDasharray="5 3"
                 fill="none"
               />
@@ -2009,11 +2038,31 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     })()
 
     return (
-      <div
-        ref={rootRef}
-        className={cn('relative h-full w-full overflow-hidden', tool !== 'cursor' && 'cursor-crosshair')}
-      >
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        <div
+          ref={rootRef}
+          className={cn('relative min-h-0 flex-1 overflow-hidden', tool !== 'cursor' && 'cursor-crosshair')}
+        >
         <div ref={containerRef} className="absolute inset-0" />
+
+        {/* symbol + interval watermark (TradingView) */}
+        <div
+          className="chart-watermark pointer-events-none absolute left-16 top-20 z-[5] select-none font-sans leading-none"
+          aria-hidden="true"
+        >
+          <div
+            className="text-[42px] font-bold tracking-tight"
+            style={{ color: t.text, opacity: 0.16 }}
+          >
+            {symbol}
+          </div>
+          <div
+            className="mt-1.5 text-[22px] font-semibold tracking-wide"
+            style={{ color: t.text, opacity: 0.13 }}
+          >
+            {tfLabel}
+          </div>
+        </div>
 
         {/* drawing layer */}
         <svg
@@ -2061,7 +2110,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           <div
             data-chart-ui
             className={cn(
-              'absolute left-1/2 top-3 z-30 flex -translate-x-1/2 items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold shadow-xl backdrop-blur',
+              'absolute left-1/2 top-11 z-40 flex -translate-x-1/2 items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold shadow-xl backdrop-blur',
               alertHit.dir === 'up'
                 ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
                 : 'border-red-500/50 bg-red-500/15 text-red-600 dark:text-red-400',
@@ -2080,7 +2129,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           <div
             data-chart-ui
             className={cn(
-              'absolute right-1.5 top-12 z-30 w-60 overflow-hidden rounded-lg border shadow-xl backdrop-blur',
+              'object-tree absolute right-1.5 top-11 z-30 w-60 overflow-hidden rounded-lg border shadow-xl backdrop-blur',
               'border-zinc-200 bg-white/95 dark:border-zinc-700 dark:bg-zinc-900/95',
             )}
           >
@@ -2179,6 +2228,105 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           </div>
         ) : null}
 
+        {/* selected-drawing property bar (TradingView) */}
+        {selectedDrawing ? (
+          <div
+            data-chart-ui
+            className="chart-props absolute left-1/2 top-11 z-30 flex -translate-x-1/2 items-center gap-1 rounded-lg border border-zinc-200/80 bg-white/90 px-1.5 py-1 shadow-sm backdrop-blur dark:border-zinc-700/70 dark:bg-zinc-900/90"
+          >
+            {DRAWING_COLORS.map((c) => (
+              <button
+                key={c}
+                type="button"
+                title={`Color ${c}`}
+                aria-label={`Drawing color ${c}`}
+                onClick={() => patchDrawing(selectedDrawing.id, { color: c })}
+                className={cn(
+                  'h-4 w-4 shrink-0 rounded-full border-2 transition-transform hover:scale-110',
+                  selectedDrawing.color === c
+                    ? 'border-zinc-800 scale-110 dark:border-zinc-100'
+                    : 'border-transparent',
+                )}
+                style={{ backgroundColor: c }}
+              />
+            ))}
+            <div className="mx-1 h-5 w-px bg-zinc-200 dark:bg-zinc-700" />
+            {[1, 2, 3, 4].map((w) => (
+              <button
+                key={w}
+                type="button"
+                title={`Line width ${w}`}
+                aria-label={`Line width ${w}`}
+                onClick={() => patchDrawing(selectedDrawing.id, { width: w })}
+                className={cn(
+                  'flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors',
+                  'text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800',
+                  (selectedDrawing.width ?? 2) === w &&
+                    'bg-blue-600 text-white hover:bg-blue-500 dark:bg-blue-600 dark:hover:bg-blue-500',
+                )}
+              >
+                <span className="block rounded-full bg-current" style={{ width: 13, height: w + 1 }} />
+              </button>
+            ))}
+            <div className="mx-1 h-5 w-px bg-zinc-200 dark:bg-zinc-700" />
+            <button
+              type="button"
+              title="Lock drawing"
+              aria-label="Lock drawing"
+              aria-pressed={selectedDrawing.locked === true}
+              onClick={() => patchDrawing(selectedDrawing.id, { locked: selectedDrawing.locked !== true })}
+              className={cn(
+                'flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors',
+                'text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800',
+                selectedDrawing.locked === true &&
+                  'bg-blue-600 text-white hover:bg-blue-500 dark:bg-blue-600 dark:hover:bg-blue-500',
+              )}
+            >
+              <svg viewBox="0 0 24 24" className="h-[17px] w-[17px]" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round">
+                <rect x="5" y="11" width="14" height="9" rx="1.5" />
+                <path d="M8 11V8a4 4 0 018 0v3" />
+                {selectedDrawing.locked === true ? <path d="M12 14.5v2.5" /> : null}
+              </svg>
+            </button>
+            <button
+              type="button"
+              title="Clone drawing"
+              aria-label="Clone drawing"
+              onClick={cloneSelected}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-600 transition-colors hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+            >
+              <svg viewBox="0 0 24 24" className="h-[17px] w-[17px]" fill="none" stroke="currentColor" strokeWidth={1.7}>
+                <rect x="9" y="9" width="11" height="11" rx="1.5" />
+                <path d="M15 9V5.5A1.5 1.5 0 0013.5 4h-8A1.5 1.5 0 004 5.5v8A1.5 1.5 0 005.5 15H9" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              title={selectedDrawing.hidden ? 'Show drawing' : 'Hide drawing'}
+              aria-label={selectedDrawing.hidden ? 'Show drawing' : 'Hide drawing'}
+              onClick={() => toggleHidden(selectedDrawing.id)}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-600 transition-colors hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+            >
+              <svg viewBox="0 0 24 24" className="h-[17px] w-[17px]" fill="none" stroke="currentColor" strokeWidth={1.7}>
+                <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z" />
+                <circle cx="12" cy="12" r="2.5" />
+                {selectedDrawing.hidden ? <path d="M4 20L20 4" /> : null}
+              </svg>
+            </button>
+            <button
+              type="button"
+              title="Delete drawing"
+              aria-label="Delete drawing"
+              onClick={deleteSelected}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-600 transition-colors hover:bg-red-100 hover:text-red-600 dark:text-zinc-400 dark:hover:bg-red-500/20 dark:hover:text-red-400"
+            >
+              <svg viewBox="0 0 24 24" className="h-[17px] w-[17px]" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round">
+                <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13" />
+              </svg>
+            </button>
+          </div>
+        ) : null}
+
         {/* inline text-note editor */}
         {textEdit && textPos ? (
           <textarea
@@ -2207,7 +2355,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         {legend || activeIds.length > 0 ? (
           <div
             className={cn(
-              'pointer-events-none absolute left-14 top-2 z-10 flex flex-col gap-1 rounded-md px-2 py-1 font-mono text-[11px] backdrop-blur-sm',
+              'pointer-events-none absolute left-14 top-11 z-10 flex flex-col gap-1 rounded-md px-2 py-1 font-mono text-[11px] backdrop-blur-sm',
               t.panel,
             )}
           >
@@ -2288,6 +2436,30 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           onApplyTemplate={applyTemplate}
           onDeleteTemplate={deleteTemplate}
         />
+        </div>
+
+        {/* status bar — sits below the time axis (TradingView style) */}
+        <div
+          className={cn(
+            'chart-status flex h-5 shrink-0 items-center justify-between border-t px-2 text-[10px] backdrop-blur',
+            'border-zinc-200/70 bg-white/85 text-zinc-500',
+            'dark:border-zinc-700/60 dark:bg-zinc-900/85 dark:text-zinc-400',
+          )}
+        >
+          <span className="tabular-nums">
+            {fmtStamp(legend?.time ?? lastBarRef.current?.time ?? 0)} UTC
+          </span>
+          <span className="flex items-center gap-2 tabular-nums">
+            <span>{barsRef.current.length.toLocaleString('en-US')} bars</span>
+            <span className="opacity-40">·</span>
+            <span>{tfLabel}</span>
+            <span className="opacity-40">·</span>
+            <span>{symbol}</span>
+            <span className="rounded bg-amber-500/15 px-1 py-px font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
+              replay
+            </span>
+          </span>
+        </div>
       </div>
     )
   },

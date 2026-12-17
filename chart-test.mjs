@@ -412,6 +412,36 @@ try {
     (await evaluate(`document.body.textContent.includes('Indicators')`))
   check('object tree panel lists objects', treeOk)
   await shot('chart-11-object-tree')
+
+  // selected-drawing property bar: pick the newest drawing from the tree
+  const beforeClone = await evaluate(`(() => {
+    const k = Object.keys(localStorage).find(k => k.startsWith('xauusd-chart-objects-v1'))
+    return k ? JSON.parse(localStorage.getItem(k)).drawings.length : -1
+  })()`)
+  const treePicked = await evaluate(`(() => {
+    const btn = document.querySelector('.object-tree .group button')
+    if (btn) btn.click()
+    return !!btn
+  })()`)
+  await sleep(300)
+  check(`property bar shown for selected drawing (${treePicked})`,
+    treePicked === true && (await evaluate(`document.querySelector('.chart-props') !== null`)))
+  await clickTitle('Lock drawing')
+  await sleep(200)
+  check('lock toggles on from property bar',
+    await evaluate(`[...document.querySelectorAll('button')].find(b => b.title === 'Lock drawing')?.getAttribute('aria-pressed') === 'true'`))
+  await clickTitle('Clone drawing')
+  await sleep(900)
+  const afterClone = await evaluate(`(() => {
+    const k = Object.keys(localStorage).find(k => k.startsWith('xauusd-chart-objects-v1'))
+    return k ? JSON.parse(localStorage.getItem(k)).drawings.length : -1
+  })()`)
+  check(`clone adds a drawing (${beforeClone} → ${afterClone})`, afterClone === beforeClone + 1)
+  await keydown('Escape')
+  await sleep(250)
+  check('Escape clears selection (property bar hidden)',
+    await evaluate(`document.querySelector('.chart-props') === null`))
+
   await clickTitle('Object tree')
   await sleep(200)
 
@@ -441,6 +471,27 @@ try {
   check(`feature toggles persisted (${JSON.stringify(persistedToggles)})`,
     Boolean(persistedToggles) && persistedToggles.magnet === true &&
     persistedToggles.sessions === true && persistedToggles.vprofile === true)
+
+  // 12. TradingView chrome: watermark, full-width top bar, status bar
+  const wmText = await evaluate(`(() => {
+    const el = document.querySelector('.chart-watermark')
+    return el ? el.textContent : null
+  })()`)
+  check(`symbol watermark rendered (${wmText})`, !!wmText && wmText.includes('XAUUSD'))
+  check('top toolbar spans the chart width', await evaluate(`(() => {
+    const b = document.querySelector('.chart-topbar')
+    if (!b) return false
+    const r = b.getBoundingClientRect()
+    const root = b.parentElement.getBoundingClientRect()
+    return Math.abs(r.left - root.left) <= 1 && Math.abs(r.width - root.width) <= 2
+  })()`))
+  const statusText = await evaluate(`(() => {
+    const el = document.querySelector('.chart-status')
+    return el ? el.textContent : null
+  })()`)
+  check(`status bar rendered (${(statusText || '').slice(0, 46)}…)`,
+    !!statusText && statusText.includes('UTC') && statusText.includes('bars'))
+  await shot('chart-12-chrome')
 
   check('no runtime errors', errors.length === 0)
 } catch (e) {

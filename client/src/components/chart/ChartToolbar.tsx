@@ -336,6 +336,21 @@ export function ChartToolbar(props: ChartToolbarProps) {
 
         <div className="my-1 h-px w-5 bg-zinc-200 dark:bg-zinc-700" />
 
+        <ToolBtn title="Delete selected (Del)" onClick={onDeleteSelected} className={cn(!hasSelection && 'opacity-40')}>
+          <Ico>
+            <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13" />
+          </Ico>
+        </ToolBtn>
+        <ToolBtn title="Clear all drawings" onClick={onClear}>
+          <Ico>
+            <path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14" />
+            <path d="M10 10v7M14 10v7" />
+          </Ico>
+        </ToolBtn>
+      </div>
+
+      {/* ---------------------------------------------- top control bar (TV) */}
+      <div className="chart-topbar absolute inset-x-0 top-0 z-20 flex h-9 items-center justify-end gap-0.5 border-b border-zinc-200/70 bg-white/85 px-1.5 backdrop-blur dark:border-zinc-700/60 dark:bg-zinc-900/85">
         <ToolBtn title="Undo last drawing (Ctrl+Z)" onClick={onUndo}>
           <Ico>
             <path d="M8 7L4 11l4 4" />
@@ -352,21 +367,7 @@ export function ChartToolbar(props: ChartToolbarProps) {
             <path d="M20 11h-9a5 5 0 000 10h3" />
           </Ico>
         </ToolBtn>
-        <ToolBtn title="Delete selected (Del)" onClick={onDeleteSelected} className={cn(!hasSelection && 'opacity-40')}>
-          <Ico>
-            <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13" />
-          </Ico>
-        </ToolBtn>
-        <ToolBtn title="Clear all drawings" onClick={onClear}>
-          <Ico>
-            <path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14" />
-            <path d="M10 10v7M14 10v7" />
-          </Ico>
-        </ToolBtn>
-      </div>
-
-      {/* ---------------------------------------------- top-right control cluster */}
-      <div className="absolute right-1.5 top-1.5 z-20 flex items-center gap-0.5 rounded-lg border border-zinc-200/80 bg-white/90 p-0.5 shadow-sm backdrop-blur dark:border-zinc-700/70 dark:bg-zinc-900/90">
+        <div className="mx-1 h-5 w-px bg-zinc-200 dark:bg-zinc-700" />
         {clusterBtn(
           'type',
           'Chart type',

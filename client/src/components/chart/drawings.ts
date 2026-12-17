@@ -91,6 +91,10 @@ export interface Drawing {
   text?: string
   /** Object-tree visibility toggle — hidden drawings render nothing. */
   hidden?: boolean
+  /** Locked drawings can't be dragged (TradingView lock). */
+  locked?: boolean
+  /** Stroke width for line-like tools (1–4). */
+  width?: number
 }
 
 export type ChartType = 'candles' | 'bars' | 'line' | 'area' | 'baseline' | 'heikinashi'
