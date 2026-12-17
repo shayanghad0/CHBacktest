@@ -210,6 +210,38 @@ function fmtStamp(t: number): string {
   return Number.isFinite(t) && t > 0 ? new Date(t * 1000).toISOString().replace('T', ' ').slice(0, 19) : '—'
 }
 
+/** Data-window value: 2 decimals for normal readings, 4 for tiny oscillator parts. */
+function fmtInd(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return '—'
+  return v.toFixed(Math.abs(v) >= 1 ? 2 : 4)
+}
+
+/** One row in the chart's right-click context menu. */
+function CtxItem({
+  onClick,
+  danger,
+  children,
+}: {
+  onClick: () => void
+  danger?: boolean
+  children: React.ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={cn(
+        'block w-full px-3 py-1.5 text-left text-xs transition-colors',
+        danger
+          ? 'text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-500/15'
+          : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800',
+      )}
+    >
+      {children}
+    </button>
+  )
+}
+
 /** Binary search for the bar at an exact time (legend lookup). */
 function findBar(bars: Candle[], time: number): Candle | null {
   let lo = 0
@@ -442,6 +474,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     const [redoCount, setRedoCount] = React.useState(0)
     const [alertHit, setAlertHit] = React.useState<{ price: number; dir: 'up' | 'down' } | null>(null)
     const [templates, setTemplates] = React.useState<StoredTemplate[]>(() => loadTemplates())
+    const [ctx, setCtx] = React.useState<{ x: number; y: number; price: number; time: number } | null>(null)
 
     const chartTypeRef = React.useRef(chartType)
     const seriesTypeRef = React.useRef(chartType)
@@ -865,6 +898,8 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       chartRef.current = chart
       priceSeriesRef.current = price
       volRef.current = vol
+      // test hook: let the E2E suite read zoom / pan state directly
+      ;(window as unknown as { __xauChart?: unknown }).__xauChart = chart
 
       // restore data if the engine already pushed bars before (re)mount
       if (barsRef.current.length) {
@@ -907,6 +942,8 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         chartRef.current = null
         priceSeriesRef.current = null
         volRef.current = null
+        const w = window as unknown as { __xauChart?: unknown }
+        if (w.__xauChart === chart) w.__xauChart = undefined
         linesRef.current.clear()
         activeIndRef.current.clear()
         indStateRef.current.clear()
@@ -1154,6 +1191,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
 
     /* -------------------------------------------------------- pointer handling */
     const onRootDown = (e: PointerEvent) => {
+      if (e.button !== 0) return // right/middle clicks belong to the context menu
       const target = e.target as HTMLElement | null
       if (target?.closest('[data-chart-ui]')) return
       if (textEditRef.current) return
@@ -1303,6 +1341,65 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       ensureGeomSync()
     }, [ensureGeomSync])
 
+    /** Quick range buttons: `null` fits everything, N shows the last N days. */
+    const setRange = React.useCallback(
+      (days: number | null) => {
+        const chart = chartRef.current
+        const bars = barsRef.current
+        if (!chart || !bars.length) return
+        const ts = chart.timeScale()
+        if (days == null) {
+          ts.fitContent()
+        } else {
+          const cutoff = bars[bars.length - 1].time - days * 86400
+          let lo = 0
+          let hi = bars.length - 1
+          let idx = bars.length - 1
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1
+            if (bars[mid].time >= cutoff) {
+              idx = mid
+              hi = mid - 1
+            } else lo = mid + 1
+          }
+          ts.setVisibleLogicalRange({ from: idx, to: bars.length - 1 + 8 })
+        }
+        ensureGeomSync()
+      },
+      [ensureGeomSync],
+    )
+
+    /** Right-click context menu (TradingView) — opens at the pointer. */
+    const onRootContext = (e: React.MouseEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target?.closest('[data-chart-ui]')) return
+      e.preventDefault()
+      const root = rootRef.current
+      if (!root) return
+      const rr = root.getBoundingClientRect()
+      const pt = fromScreen(e.clientX - rr.left, e.clientY - rr.top)
+      setCtx({
+        x: e.clientX,
+        y: e.clientY,
+        price: pt?.price ?? lastBarRef.current?.close ?? 0,
+        time: pt?.time ?? lastBarRef.current?.time ?? 0,
+      })
+    }
+
+    /** Add a 1-point drawing at the context-menu position. */
+    const ctxAdd = (tool: Drawing['tool']) => {
+      if (!ctx) return
+      if (ctx.time > 0 && ctx.price > 0) {
+        pushDrawing({
+          id: newDrawingId(),
+          tool,
+          points: [{ time: ctx.time, price: ctx.price }],
+          color: colorRef.current,
+        })
+      }
+      setCtx(null)
+    }
+
     const screenshot = React.useCallback(() => {
       const canvas = chartRef.current?.takeScreenshot(false, false)
       if (!canvas) return
@@ -1338,6 +1435,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           setDraft(null)
           setSelectedId(null)
           setTool('cursor')
+          setCtx(null)
           return
         }
         if ((e.key === 'Delete' || e.key === 'Backspace') && selectedRef.current) {
@@ -1564,6 +1662,9 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     const activeIds = ALL_INDICATORS.filter((id) => indicators[id])
     const hasSelection = !!selectedId && drawings.some((d) => d.id === selectedId)
     const selectedDrawing = selectedId ? (drawings.find((d) => d.id === selectedId) ?? null) : null
+    // data window: indicator values at the crosshair / last-bar index
+    const legendIdx =
+      legend?.time != null && barsRef.current.length ? barIndex(barsRef.current, legend.time) : -1
 
     const handles = (pts: XY[], d: Drawing) =>
       selectedId === d.id
@@ -2041,6 +2142,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       <div className="flex h-full w-full flex-col overflow-hidden">
         <div
           ref={rootRef}
+          onContextMenu={onRootContext}
           className={cn('relative min-h-0 flex-1 overflow-hidden', tool !== 'cursor' && 'cursor-crosshair')}
         >
         <div ref={containerRef} className="absolute inset-0" />
@@ -2388,7 +2490,33 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
                 <span className={t.label}>Vol {compactVolume(legend.volume)}</span>
               </div>
             ) : null}
-            {activeIds.length > 0 ? (
+            {activeIds.length > 0 && legend ? (
+              <div className="legend-inds flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-zinc-500/20 pt-1">
+                {activeIds.map((id) => {
+                  const st = indStateRef.current.get(id)
+                  const vals = st && legendIdx >= 0 ? valueAt(id, st.arrays, legendIdx) : null
+                  return (
+                    <span key={id} className="flex items-baseline gap-1.5">
+                      <span
+                        style={{ color: INDICATOR_COLOR[id] }}
+                        className="font-sans text-[10px] font-semibold tracking-wide"
+                      >
+                        {INDICATOR_LABELS[id]}
+                      </span>
+                      {vals ? (
+                        <span className="flex items-baseline gap-1.5 tabular-nums">
+                          {INDICATOR_SUBS[id].map((sub) => (
+                            <span key={sub.key} className={t.label}>
+                              {sub.title} {fmtInd(vals[sub.key])}
+                            </span>
+                          ))}
+                        </span>
+                      ) : null}
+                    </span>
+                  )
+                })}
+              </div>
+            ) : activeIds.length > 0 ? (
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-zinc-500/20 pt-1">
                 {activeIds.map((id) => (
                   <span
@@ -2402,6 +2530,58 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
               </div>
             ) : null}
           </div>
+        ) : null}
+
+        {/* right-click context menu (TradingView) */}
+        {ctx ? (
+          <>
+            <div
+              data-chart-ui
+              className="fixed inset-0 z-40"
+              onPointerDown={() => setCtx(null)}
+              onContextMenu={(e) => {
+                e.preventDefault()
+                setCtx(null)
+              }}
+            />
+            <div
+              data-chart-ui
+              className="fixed z-50 w-52 overflow-hidden rounded-lg border border-zinc-200 bg-white/95 py-1 shadow-xl backdrop-blur dark:border-zinc-700 dark:bg-zinc-900/95"
+              style={{
+                left: Math.min(ctx.x, window.innerWidth - 220),
+                top: Math.min(ctx.y, window.innerHeight - 190),
+              }}
+            >
+              <CtxItem
+                onClick={() => {
+                  setCtx(null)
+                  fitChart()
+                }}
+              >
+                Reset chart view
+              </CtxItem>
+              <CtxItem onClick={() => ctxAdd('hline')}>Add horizontal line</CtxItem>
+              <CtxItem onClick={() => ctxAdd('alert')}>Add price alert</CtxItem>
+              <CtxItem
+                onClick={() => {
+                  void navigator.clipboard?.writeText(ctx.price.toFixed(digits))
+                  setCtx(null)
+                }}
+              >
+                Copy price {ctx.price.toFixed(digits)}
+              </CtxItem>
+              <div className="my-1 h-px bg-zinc-200 dark:bg-zinc-700" />
+              <CtxItem
+                danger
+                onClick={() => {
+                  setCtx(null)
+                  clearDrawings()
+                }}
+              >
+                Remove all drawings
+              </CtxItem>
+            </div>
+          </>
         ) : null}
 
         <ChartToolbar
@@ -2422,6 +2602,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           scaleMode={scaleMode}
           onScaleMode={setScaleMode}
           onFit={fitChart}
+          onRange={setRange}
           onScreenshot={screenshot}
           magnet={magnet}
           onToggleMagnet={() => setMagnet((m) => !m)}

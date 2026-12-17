@@ -229,6 +229,8 @@ export interface ChartToolbarProps {
   scaleMode: ScaleMode
   onScaleMode: (m: ScaleMode) => void
   onFit: () => void
+  /** Quick time-range buttons: `null` fits everything, N = visible days. */
+  onRange?: (days: number | null) => void
   onScreenshot: () => void
   magnet: boolean
   onToggleMagnet: () => void
@@ -266,6 +268,7 @@ export function ChartToolbar(props: ChartToolbarProps) {
     scaleMode,
     onScaleMode,
     onFit,
+    onRange,
     onScreenshot,
     magnet,
     onToggleMagnet,
@@ -350,7 +353,32 @@ export function ChartToolbar(props: ChartToolbarProps) {
       </div>
 
       {/* ---------------------------------------------- top control bar (TV) */}
-      <div className="chart-topbar absolute inset-x-0 top-0 z-20 flex h-9 items-center justify-end gap-0.5 border-b border-zinc-200/70 bg-white/85 px-1.5 backdrop-blur dark:border-zinc-700/60 dark:bg-zinc-900/85">
+      <div className="chart-topbar absolute inset-x-0 top-0 z-20 flex h-9 items-center gap-0.5 border-b border-zinc-200/70 bg-white/85 px-1.5 backdrop-blur dark:border-zinc-700/60 dark:bg-zinc-900/85">
+        {/* quick time-range buttons (TradingView) */}
+        <div className="flex items-center gap-0.5">
+          <ToolBtn
+            title="Range 1D"
+            onClick={() => onRange?.(1)}
+            className="w-auto px-1.5 text-[11px] font-bold"
+          >
+            1D
+          </ToolBtn>
+          <ToolBtn
+            title="Range 2D"
+            onClick={() => onRange?.(2)}
+            className="w-auto px-1.5 text-[11px] font-bold"
+          >
+            2D
+          </ToolBtn>
+          <ToolBtn
+            title="Range All"
+            onClick={() => onRange?.(null)}
+            className="w-auto px-1.5 text-[11px] font-bold"
+          >
+            All
+          </ToolBtn>
+        </div>
+        <div className="flex-1" />
         <ToolBtn title="Undo last drawing (Ctrl+Z)" onClick={onUndo}>
           <Ico>
             <path d="M8 7L4 11l4 4" />

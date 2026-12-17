@@ -77,6 +77,36 @@ const clickTitle = (title) =>
 const shapeLines = () => evaluate(`document.querySelectorAll('svg.pointer-events-none line').length`)
 const overlaySvg = () => `document.querySelector('svg.pointer-events-none')`
 
+/**
+ * Drag across the chart with trusted CDP mouse input — lightweight-charts only
+ * reacts to real mousedown/mousemove on <html>, which synthetic pointer
+ * events never reach.
+ */
+const dragMouse = async (fx1, fy1, fx2, fy2) => {
+  const p = await evaluate(`(() => {
+    const root = document.querySelector('canvas')?.parentElement?.parentElement
+    const r = root.getBoundingClientRect()
+    return {
+      x1: r.left + r.width * ${fx1}, y1: r.top + r.height * ${fy1},
+      x2: r.left + r.width * ${fx2}, y2: r.top + r.height * ${fy2},
+    }
+  })()`)
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x1, y: p.y1 })
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: p.x1, y: p.y1, button: 'left', buttons: 1, clickCount: 1 })
+  for (let i = 1; i <= 8; i++) {
+    const t = i / 8
+    await send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: p.x1 + (p.x2 - p.x1) * t,
+      y: p.y1 + (p.y2 - p.y1) * t,
+      button: 'left',
+      buttons: 1,
+    })
+    await sleep(30)
+  }
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: p.x2, y: p.y2, button: 'left', buttons: 0, clickCount: 1 })
+}
+
 /** Single pointer press→release at a fractional position on the chart. */
 const clickChartAt = (fx, fy) =>
   evaluate(`(() => {
@@ -492,6 +522,108 @@ try {
   check(`status bar rendered (${(statusText || '').slice(0, 46)}…)`,
     !!statusText && statusText.includes('UTC') && statusText.includes('bars'))
   await shot('chart-12-chrome')
+
+  // 13. interaction: data window, range buttons, wheel zoom, pan, context menu
+  await clickTitle('Clear all drawings')
+  await sleep(300)
+
+  // seek deep into the series so a 1-day window is narrower than the full fit
+  const seekDeep = await evaluate(`(() => {
+    const el = document.querySelector('input[type=range][aria-label="Replay position"]')
+    if (!el || el.disabled) return false
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+    setter.call(el, '100000')
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+    return true
+  })()`)
+  await sleep(1600)
+  check(`replay seeked deep for range tests (${seekDeep})`, seekDeep === true)
+  await clickTitle('Fit chart content')
+  await sleep(700)
+
+  // data window: indicator values at the crosshair bar
+  await evaluate(`(() => {
+    const x = window.innerWidth * 0.5, y = window.innerHeight * 0.45
+    const el = document.elementFromPoint(x, y)
+    if (!el) return false
+    const opts = { clientX: x, clientY: y, pointerId: 1, isPrimary: true, bubbles: true, cancelable: true }
+    el.dispatchEvent(new PointerEvent('pointermove', opts))
+    el.dispatchEvent(new MouseEvent('mousemove', opts))
+    return true
+  })()`)
+  await sleep(450)
+  const legendInds = await evaluate(`(() => {
+    const el = document.querySelector('.legend-inds')
+    return el ? el.textContent : null
+  })()`)
+  check(`data window shows indicator values (${(legendInds || '').slice(0, 70)}…)`,
+    !!legendInds && legendInds.includes('SMA 20') && /\d\.\d/.test(legendInds))
+
+  const readRange = () => evaluate(`(() => {
+    const r = window.__xauChart?.timeScale().getVisibleLogicalRange()
+    return r ? { from: Math.round(r.from), to: Math.round(r.to), span: Math.round(r.to - r.from) } : null
+  })()`)
+
+  await clickTitle('Range All')
+  await sleep(500)
+  const rangeFit = await readRange()
+  await clickTitle('Range 1D')
+  await sleep(500)
+  const range1d = await readRange()
+  check(`Range 1D narrows the window (fit ${rangeFit?.span} → 1D ${range1d?.span})`,
+    !!rangeFit && !!range1d && range1d.span < rangeFit.span && range1d.span > rangeFit.span * 0.5)
+  await clickTitle('Range All')
+  await sleep(500)
+  const rangeBack = await readRange()
+  check(`Range All restores the full fit (${rangeBack?.span} ≈ ${rangeFit?.span})`,
+    !!rangeBack && !!rangeFit && Math.abs(rangeBack.span - rangeFit.span) <= 4)
+
+  // mouse-wheel zoom (TradingView: wheel over the chart zooms time)
+  const preWheel = await readRange()
+  await evaluate(`(() => {
+    const x = window.innerWidth * 0.5, y = window.innerHeight * 0.45
+    const el = document.elementFromPoint(x, y)
+    if (!el) return false
+    el.dispatchEvent(new WheelEvent('wheel', { clientX: x, clientY: y, deltaY: -600, deltaX: 0, deltaMode: 0, bubbles: true, cancelable: true }))
+    return true
+  })()`)
+  await sleep(500)
+  const postWheel = await readRange()
+  check(`wheel zoom changes the visible span (${preWheel?.span} → ${postWheel?.span})`,
+    !!preWheel && !!postWheel && preWheel.span !== postWheel.span)
+
+  // drag-pan: sweeping left moves the window forward in time
+  const prePan = await readRange()
+  await dragMouse(0.8, 0.15, 0.2, 0.15)
+  await sleep(600)
+  const postPan = await readRange()
+  check(`drag-pan shifts the time window (${prePan?.from} → ${postPan?.from})`,
+    !!prePan && !!postPan && Math.abs(postPan.from - prePan.from) > 100)
+
+  // right-click context menu → add a horizontal line at the pointer
+  const linesBeforeCtx = await shapeLines()
+  await evaluate(`(() => {
+    const x = window.innerWidth * 0.7, y = window.innerHeight * 0.3
+    const el = document.elementFromPoint(x, y)
+    if (!el) return false
+    const mk = (type, opts) => el.dispatchEvent(new PointerEvent(type, { clientX: x, clientY: y, pointerId: 1, isPrimary: true, bubbles: true, cancelable: true, ...opts }))
+    mk('pointerdown', { button: 2, buttons: 2 })
+    mk('pointerup', { button: 2, buttons: 0 })
+    el.dispatchEvent(new MouseEvent('contextmenu', { clientX: x, clientY: y, bubbles: true, cancelable: true }))
+    return true
+  })()`)
+  await sleep(350)
+  check('right-click opens the context menu',
+    await evaluate(`document.body.textContent.includes('Reset chart view')`))
+  await clickText('button', 'Add horizontal line')
+  await sleep(400)
+  const linesAfterCtx = await shapeLines()
+  check(`context menu adds a horizontal line (${linesBeforeCtx} → ${linesAfterCtx})`,
+    linesAfterCtx === linesBeforeCtx + 1)
+  check('context menu closed after action',
+    await evaluate(`document.body.textContent.includes('Reset chart view') === false`))
+  await shot('chart-13-interaction')
 
   check('no runtime errors', errors.length === 0)
 } catch (e) {
