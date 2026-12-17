@@ -9,10 +9,11 @@
 
 import type { Candle } from '@/lib/types'
 
-export const ALL_INDICATORS = ['sma', 'ema', 'bb', 'rsi', 'macd'] as const
+export const ALL_INDICATORS = ['sma', 'ema', 'bb', 'rsi', 'macd', 'atr', 'vwap', 'supertrend', 'stoch'] as const
 export type IndicatorId = (typeof ALL_INDICATORS)[number]
 
-export const isOscillator = (id: IndicatorId): boolean => id === 'rsi' || id === 'macd'
+export const isOscillator = (id: IndicatorId): boolean =>
+  id === 'rsi' || id === 'macd' || id === 'atr' || id === 'stoch'
 
 export const INDICATOR_LABELS: Record<IndicatorId, string> = {
   sma: 'SMA 20',
@@ -20,6 +21,10 @@ export const INDICATOR_LABELS: Record<IndicatorId, string> = {
   bb: 'BB 20 2',
   rsi: 'RSI 14',
   macd: 'MACD 12 26 9',
+  atr: 'ATR 14',
+  vwap: 'VWAP',
+  supertrend: 'SuperTrend 10 3',
+  stoch: 'Stoch 14 3 3',
 }
 
 export const INDICATOR_COLOR: Record<IndicatorId, string> = {
@@ -28,6 +33,10 @@ export const INDICATOR_COLOR: Record<IndicatorId, string> = {
   bb: '#2962ff',
   rsi: '#7e57c2',
   macd: '#2962ff',
+  atr: '#f59e0b',
+  vwap: '#ab47bc',
+  supertrend: '#26a69a',
+  stoch: '#2962ff',
 }
 
 export interface SubDef {
@@ -53,6 +62,13 @@ export const INDICATOR_SUBS: Record<IndicatorId, SubDef[]> = {
     { key: 'signal', kind: 'line', color: '#ff6d00', width: 1, title: 'Signal' },
     { key: 'hist', kind: 'hist', color: '#26a69a', width: 1, title: 'Histogram' },
   ],
+  atr: [{ key: 'atr', kind: 'line', color: '#f59e0b', width: 2, title: 'ATR 14' }],
+  vwap: [{ key: 'vwap', kind: 'line', color: '#ab47bc', width: 2, title: 'VWAP' }],
+  supertrend: [{ key: 'st', kind: 'line', color: '#26a69a', width: 2, title: 'SuperTrend' }],
+  stoch: [
+    { key: 'k', kind: 'line', color: '#2962ff', width: 2, title: '%K' },
+    { key: 'd', kind: 'line', color: '#ff6d00', width: 1, title: '%D' },
+  ],
 }
 
 const SMA_P = 20
@@ -63,6 +79,11 @@ const RSI_P = 14
 const MACD_FAST = 12
 const MACD_SLOW = 26
 const MACD_SIG = 9
+const ATR_P = 14
+const ST_P = 10
+const ST_F = 3
+const STOCH_K = 14
+const STOCH_D = 3
 
 const alpha = (period: number) => 2 / (period + 1)
 
@@ -72,6 +93,8 @@ export type Arrays = Record<string, (number | null)[]>
 export function primaryKey(id: IndicatorId): string {
   if (id === 'bb') return 'basis'
   if (id === 'macd') return 'macd'
+  if (id === 'supertrend') return 'st'
+  if (id === 'stoch') return 'k'
   return id
 }
 
@@ -87,6 +110,14 @@ function emptyFor(id: IndicatorId): Arrays {
       return { rsi: [], gAvg: [], lAvg: [] }
     case 'macd':
       return { emaF: [], emaS: [], macd: [], signal: [], hist: [] }
+    case 'atr':
+      return { atr: [] }
+    case 'vwap':
+      return { vwap: [], pv: [], vv: [] }
+    case 'supertrend':
+      return { atr: [], up: [], dn: [], st: [] }
+    case 'stoch':
+      return { raw: [], k: [], d: [] }
   }
 }
 
@@ -189,6 +220,120 @@ export function computeAt(id: IndicatorId, a: Arrays, bars: Candle[], i: number)
       a.macd[i] = a.emaF[i]! - a.emaS[i]!
       a.signal[i] = (a.signal[i - 1] ?? 0) + alpha(MACD_SIG) * (a.macd[i]! - (a.signal[i - 1] ?? 0))
       a.hist[i] = a.macd[i]! - a.signal[i]!
+      return
+    }
+    case 'atr': {
+      // Wilder ATR: SMA seed over the first ATR_P true ranges, then smoothed.
+      const b = bars[i]
+      const pc = i > 0 ? bars[i - 1].close : b.open
+      const tr = Math.max(b.high - b.low, Math.abs(b.high - pc), Math.abs(b.low - pc))
+      if (i < ATR_P - 1) {
+        a.atr[i] = null
+        return
+      }
+      if (i === ATR_P - 1) {
+        let sum = 0
+        for (let j = i - ATR_P + 1; j <= i; j++) {
+          const x = bars[j]
+          const p = j > 0 ? bars[j - 1].close : x.open
+          sum += Math.max(x.high - x.low, Math.abs(x.high - p), Math.abs(x.low - p))
+        }
+        a.atr[i] = sum / ATR_P
+        return
+      }
+      a.atr[i] = ((a.atr[i - 1] ?? tr) * (ATR_P - 1) + tr) / ATR_P
+      return
+    }
+    case 'vwap': {
+      // session (UTC day) anchored VWAP on typical price
+      const b = bars[i]
+      const typ = (b.high + b.low + c) / 3
+      const vol = b.volume || 0
+      const day = Math.floor(b.time / 86400)
+      const prevDay = i > 0 ? Math.floor(bars[i - 1].time / 86400) : -1
+      const pv0 = i > 0 && day === prevDay ? (a.pv[i - 1] ?? 0) : 0
+      const vv0 = i > 0 && day === prevDay ? (a.vv[i - 1] ?? 0) : 0
+      const pv = pv0 + typ * vol
+      const vv = vv0 + vol
+      a.pv[i] = pv
+      a.vv[i] = vv
+      a.vwap[i] = vv > 0 ? pv / vv : (i > 0 ? a.vwap[i - 1] ?? typ : typ)
+      return
+    }
+    case 'supertrend': {
+      // SuperTrend(10, 3) on a local Wilder ATR
+      const b = bars[i]
+      const pc = i > 0 ? bars[i - 1].close : b.open
+      const tr = Math.max(b.high - b.low, Math.abs(b.high - pc), Math.abs(b.low - pc))
+      if (i < ST_P - 1) {
+        a.atr[i] = null
+        a.up[i] = null
+        a.dn[i] = null
+        a.st[i] = null
+        return
+      }
+      if (i === ST_P - 1) {
+        let sum = 0
+        for (let j = i - ST_P + 1; j <= i; j++) {
+          const x = bars[j]
+          const p = j > 0 ? bars[j - 1].close : x.open
+          sum += Math.max(x.high - x.low, Math.abs(x.high - p), Math.abs(x.low - p))
+        }
+        a.atr[i] = sum / ST_P
+      } else {
+        a.atr[i] = ((a.atr[i - 1] ?? tr) * (ST_P - 1) + tr) / ST_P
+      }
+      const mid = (b.high + b.low) / 2
+      const bu = mid + ST_F * a.atr[i]!
+      const bd = mid - ST_F * a.atr[i]!
+      const pu = a.up[i - 1]
+      const pd = a.dn[i - 1]
+      const up = pu == null || bu < pu || pc > pu ? bu : pu
+      const dn = pd == null || bd > pd || pc < pd ? bd : pd
+      a.up[i] = up
+      a.dn[i] = dn
+      if (pu == null || pd == null || a.st[i - 1] == null) {
+        // first valid bar: pick the side the close is on
+        a.st[i] = c >= mid ? dn : up
+      } else {
+        const wasUp = a.st[i - 1] === pd
+        const isUp = wasUp ? c >= dn : c > up
+        a.st[i] = isUp ? dn : up
+      }
+      return
+    }
+    case 'stoch': {
+      const b = bars[i]
+      if (i < STOCH_K - 1) {
+        a.raw[i] = null
+        a.k[i] = null
+        a.d[i] = null
+        return
+      }
+      let hh = -Infinity
+      let ll = Infinity
+      for (let j = i - STOCH_K + 1; j <= i; j++) {
+        if (bars[j].high > hh) hh = bars[j].high
+        if (bars[j].low < ll) ll = bars[j].low
+      }
+      a.raw[i] = hh > ll ? (100 * (c - ll)) / (hh - ll) : null
+      if (i < STOCH_K - 1 + STOCH_D - 1) {
+        a.k[i] = null
+        a.d[i] = null
+        return
+      }
+      const r0 = a.raw[i - STOCH_D + 1]
+      const r1 = a.raw[i - STOCH_D + 2]
+      const r2 = a.raw[i]
+      a.k[i] = r0 == null || r1 == null || r2 == null ? null : (r0 + r1 + r2) / STOCH_D
+      if (i < STOCH_K - 1 + 2 * (STOCH_D - 1)) {
+        a.d[i] = null
+        return
+      }
+      const k0 = a.k[i - STOCH_D + 1]
+      const k1 = a.k[i - STOCH_D + 2]
+      const k2 = a.k[i]
+      a.d[i] = k0 == null || k1 == null || k2 == null ? null : (k0 + k1 + k2) / STOCH_D
       return
     }
   }

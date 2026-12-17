@@ -13,25 +13,63 @@ export type DrawingTool =
   | 'cursor'
   | 'trend'
   | 'ray'
+  | 'eline'
   | 'hline'
+  | 'vline'
+  | 'cross'
   | 'rect'
+  | 'ellipse'
   | 'fib'
   | 'arrow'
+  | 'brush'
   | 'text'
+  | 'measure'
+  | 'longpos'
+  | 'shortpos'
+  | 'alert'
 
 export type ShapeTool = Exclude<DrawingTool, 'cursor'>
 
-export const SHAPE_TOOLS: ShapeTool[] = ['trend', 'ray', 'hline', 'rect', 'fib', 'arrow', 'text']
+export const SHAPE_TOOLS: ShapeTool[] = [
+  'trend',
+  'ray',
+  'eline',
+  'hline',
+  'vline',
+  'cross',
+  'rect',
+  'ellipse',
+  'fib',
+  'arrow',
+  'brush',
+  'text',
+  'measure',
+  'longpos',
+  'shortpos',
+  'alert',
+]
+
+/** Tools that commit on a single click instead of a press-drag. */
+export const ONE_POINT_TOOLS = new Set<ShapeTool>(['hline', 'vline', 'cross', 'alert'])
 
 export const TOOL_LABELS: Record<DrawingTool, string> = {
   cursor: 'Cursor (select / move)',
   trend: 'Trend line',
   ray: 'Ray',
+  eline: 'Extended line',
   hline: 'Horizontal line',
+  vline: 'Vertical line',
+  cross: 'Cross line',
   rect: 'Rectangle',
+  ellipse: 'Ellipse',
   fib: 'Fib retracement',
   arrow: 'Arrow',
+  brush: 'Brush',
   text: 'Text note',
+  measure: 'Measure',
+  longpos: 'Long position',
+  shortpos: 'Short position',
+  alert: 'Price alert',
 }
 
 export const DRAWING_COLORS = ['#2962ff', '#ef5350', '#26a69a', '#f59e0b', '#ab47bc']
@@ -47,14 +85,16 @@ export interface Pt {
 export interface Drawing {
   id: string
   tool: ShapeTool
-  /** 1 point (hline, text), 2 points (everything else). */
+  /** 1 point (hline, vline, cross, alert, text), 2 points (most), N points (brush). */
   points: Pt[]
   color: string
   text?: string
+  /** Object-tree visibility toggle — hidden drawings render nothing. */
+  hidden?: boolean
 }
 
-export type ChartType = 'candles' | 'bars' | 'line' | 'area' | 'baseline'
-export const CHART_TYPES: ChartType[] = ['candles', 'bars', 'line', 'area', 'baseline']
+export type ChartType = 'candles' | 'bars' | 'line' | 'area' | 'baseline' | 'heikinashi'
+export const CHART_TYPES: ChartType[] = ['candles', 'bars', 'line', 'area', 'baseline', 'heikinashi']
 
 export const CHART_TYPE_LABELS: Record<ChartType, string> = {
   candles: 'Candles',
@@ -62,6 +102,7 @@ export const CHART_TYPE_LABELS: Record<ChartType, string> = {
   line: 'Line',
   area: 'Area',
   baseline: 'Baseline',
+  heikinashi: 'Heikin Ashi',
 }
 
 export type ScaleMode = 'normal' | 'log' | 'percent'
@@ -79,6 +120,12 @@ export interface ChartObjects {
   indicators: Partial<Record<IndicatorId, boolean>>
   chartType: ChartType
   scaleMode: ScaleMode
+  /** Snap drawings to OHLC. */
+  magnet?: boolean
+  /** Asia / London / New York session bands. */
+  sessions?: boolean
+  /** Visible-range volume profile overlay. */
+  vprofile?: boolean
 }
 
 const STORE_PREFIX = 'xauusd-chart-objects-v1'
@@ -105,6 +152,9 @@ export function loadChartObjects(sessionId?: string): ChartObjects | null {
       indicators: o.indicators ?? {},
       chartType: CHART_TYPES.includes(o.chartType as ChartType) ? (o.chartType as ChartType) : 'candles',
       scaleMode: o.scaleMode === 'log' || o.scaleMode === 'percent' ? o.scaleMode : 'normal',
+      magnet: o.magnet === true,
+      sessions: o.sessions === true,
+      vprofile: o.vprofile === true,
     }
   } catch {
     return null
@@ -158,6 +208,24 @@ export function rayEnd(a: XY, b: XY, w: number, h: number): XY {
   return { x: a.x + dx * t, y: a.y + dy * t }
 }
 
+/** Endpoints of the infinite line through `a` and `b`, clipped to the pane. */
+export function lineEnds(a: XY, b: XY, w: number, h: number): [XY, XY] {
+  return [rayEnd(b, a, w, h), rayEnd(a, b, w, h)]
+}
+
+/** Bounding-box outline grab used by rect-like shapes. */
+function boxNearEdge(mx: number, my: number, x0: number, y0: number, x1: number, y1: number): boolean {
+  const inBox = mx >= x0 - NEAR && mx <= x1 + NEAR && my >= y0 - NEAR && my <= y1 + NEAR
+  if (!inBox) return false
+  // only the outline grabs (the inside stays draggable for the chart)
+  return (
+    distToSegment(mx, my, x0, y0, x1, y0) <= NEAR ||
+    distToSegment(mx, my, x1, y0, x1, y1) <= NEAR ||
+    distToSegment(mx, my, x1, y1, x0, y1) <= NEAR ||
+    distToSegment(mx, my, x0, y1, x0, y0) <= NEAR
+  )
+}
+
 /** Bounding box for a text drawing anchored at `origin` (baseline point). */
 export function textBounds(text: string | undefined, origin: XY): { x: number; y: number; w: number; h: number } {
   const w = (text?.length ?? 4) * 7.2 + 10
@@ -183,13 +251,28 @@ export function hitTestDrawing(
 
   switch (d.tool) {
     case 'hline':
+    case 'alert':
       return Math.abs(my - p0.y) <= 4
 
+    case 'vline':
+      return Math.abs(mx - p0.x) <= 4
+
+    case 'cross':
+      return Math.abs(my - p0.y) <= 4 || Math.abs(mx - p0.x) <= 4
+
     case 'trend':
-    case 'arrow': {
+    case 'arrow':
+    case 'measure': {
       const p1 = d.points[1] ? toScreen(d.points[1]) : null
       if (!p1) return false
       return distToSegment(mx, my, p0.x, p0.y, p1.x, p1.y) <= NEAR
+    }
+
+    case 'eline': {
+      const p1 = d.points[1] ? toScreen(d.points[1]) : null
+      if (!p1) return false
+      const [a, b] = lineEnds(p0, p1, w, h)
+      return distToSegment(mx, my, a.x, a.y, b.x, b.y) <= NEAR
     }
 
     case 'ray': {
@@ -199,22 +282,40 @@ export function hitTestDrawing(
       return distToSegment(mx, my, p0.x, p0.y, end.x, end.y) <= NEAR
     }
 
-    case 'rect': {
+    case 'rect':
+    case 'longpos':
+    case 'shortpos': {
       const p1 = d.points[1] ? toScreen(d.points[1]) : null
       if (!p1) return false
       const x0 = Math.min(p0.x, p1.x)
       const x1 = Math.max(p0.x, p1.x)
       const y0 = Math.min(p0.y, p1.y)
       const y1 = Math.max(p0.y, p1.y)
-      const inBox = mx >= x0 - NEAR && mx <= x1 + NEAR && my >= y0 - NEAR && my <= y1 + NEAR
-      if (!inBox) return false
-      // only the outline grabs (the inside stays draggable for the chart)
-      const nearEdge =
-        distToSegment(mx, my, x0, y0, x1, y0) <= NEAR ||
-        distToSegment(mx, my, x1, y0, x1, y1) <= NEAR ||
-        distToSegment(mx, my, x1, y1, x0, y1) <= NEAR ||
-        distToSegment(mx, my, x0, y1, x0, y0) <= NEAR
-      return nearEdge
+      return boxNearEdge(mx, my, x0, y0, x1, y1)
+    }
+
+    case 'ellipse': {
+      const p1 = d.points[1] ? toScreen(d.points[1]) : null
+      if (!p1) return false
+      const cx = (p0.x + p1.x) / 2
+      const cy = (p0.y + p1.y) / 2
+      const rx = Math.abs(p1.x - p0.x) / 2
+      const ry = Math.abs(p1.y - p0.y) / 2
+      if (rx < 2 || ry < 2) return false
+      const nx = (mx - cx) / rx
+      const ny = (my - cy) / ry
+      const r = Math.hypot(nx, ny)
+      // ring grab: |r−1| × radius approximates the distance to the outline
+      return Math.abs(r - 1) * Math.min(rx, ry) <= NEAR
+    }
+
+    case 'brush': {
+      const pts = d.points.map(toScreen).filter((p): p is XY => p !== null)
+      if (pts.length < 2) return false
+      for (let i = 1; i < pts.length; i++) {
+        if (distToSegment(mx, my, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y) <= NEAR) return true
+      }
+      return false
     }
 
     case 'fib': {

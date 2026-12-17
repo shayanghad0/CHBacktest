@@ -2,12 +2,16 @@
 
 /**
  * TradingView-style chart (lightweight-charts v5) with:
- *  - candles / bars / line / area / baseline series + volume overlay
+ *  - candles / bars / line / area / baseline / Heikin Ashi series + volume overlay
  *  - crosshair with OHLC legend, UTC time scale, theme following the app
- *  - drawing tools (trend, ray, hline, rect, fib, arrow, text) with select,
- *    move, undo and per-session persistence
- *  - indicators: SMA / EMA / Bollinger on the main pane, RSI / MACD panes
+ *  - drawing tools (trend, ray, extended line, h/v/cross line, rect, ellipse,
+ *    fib, arrow, brush, text, measure, long/short position, price alert) with
+ *    select, move, undo / redo, magnet snap and per-session persistence
+ *  - indicators: SMA / EMA / Bollinger / VWAP / SuperTrend on the main pane,
+ *    RSI / MACD / ATR / Stochastic panes
  *  - price-scale modes (normal / log / %), fit-content, PNG screenshot
+ *  - session bands (Asia / London / NY), visible-range volume profile,
+ *    object tree, chart templates, hotkeys
  *  - entry / TP / SL price lines for every open position
  *  - imperative handle (setBars / updateBar / setLines) so the replay engine
  *    can stream updates without React re-renders
@@ -37,11 +41,14 @@ import {
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts'
-import { ChartToolbar } from './ChartToolbar'
+import { ChartToolbar, type TemplateInfo } from './ChartToolbar'
 import {
   DRAWING_COLORS,
   FIB_LEVELS,
+  ONE_POINT_TOOLS,
+  TOOL_LABELS,
   hitTestDrawing,
+  lineEnds,
   loadChartObjects,
   MAX_DRAWINGS,
   newDrawingId,
@@ -118,6 +125,8 @@ interface Gesture {
   tool: ShapeTool
   from: Pt
   color: string
+  /** Freehand points for the brush tool. */
+  pts?: Pt[]
 }
 
 interface Drag {
@@ -146,7 +155,11 @@ const histDataList = (bars: Candle[], theme: 'dark' | 'light') =>
   bars.map((b) => histData(b, volColor(b, theme)))
 
 const priceData = (bars: Candle[], type: ChartType): unknown[] =>
-  type === 'candles' || type === 'bars' ? bars.map(candleData) : bars.map(lineData)
+  type === 'candles' || type === 'bars'
+    ? bars.map(candleData)
+    : type === 'heikinashi'
+      ? haBars(bars).map(candleData)
+      : bars.map(lineData)
 
 const THEME = {
   dark: {
@@ -204,6 +217,110 @@ function findBar(bars: Candle[], time: number): Candle | null {
     else hi = mid - 1
   }
   return null
+}
+
+/** Index of the bar nearest to `time` (clamped to the series bounds). */
+function barIndex(bars: Candle[], time: number): number {
+  let lo = 0
+  let hi = bars.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (bars[mid].time === time) return mid
+    if (bars[mid].time < time) lo = mid + 1
+    else hi = mid - 1
+  }
+  return Math.max(0, Math.min(bars.length - 1, lo < bars.length ? lo : hi))
+}
+
+/** One Heikin Ashi bar from a raw bar and the previous HA bar. */
+function haOne(bar: Candle, prev: Candle | null): Candle {
+  const hc = (bar.open + bar.high + bar.low + bar.close) / 4
+  const ho = prev ? (prev.open + prev.close) / 2 : (bar.open + bar.close) / 2
+  return {
+    time: bar.time,
+    open: ho,
+    high: Math.max(bar.high, ho, hc),
+    low: Math.min(bar.low, ho, hc),
+    close: hc,
+    volume: bar.volume,
+  }
+}
+
+/** Full Heikin Ashi transform of a bar series. */
+function haBars(bars: Candle[]): Candle[] {
+  const out: Candle[] = []
+  for (let i = 0; i < bars.length; i++) out.push(haOne(bars[i], out[i - 1] ?? null))
+  return out
+}
+
+/** UTC session windows (TradingView's default session coloring). */
+const SESSION_DEFS = [
+  { name: 'Asia', from: 0, to: 6, fill: 'rgba(99,102,241,0.07)', label: '#818cf8' },
+  { name: 'London', from: 6, to: 13, fill: 'rgba(59,130,246,0.08)', label: '#60a5fa' },
+  { name: 'New York', from: 13, to: 21, fill: 'rgba(16,185,129,0.08)', label: '#34d399' },
+] as const
+
+function sessionIndex(time: number): number {
+  const h = (((time % 86400) + 86400) % 86400) / 3600
+  for (let i = 0; i < SESSION_DEFS.length; i++) {
+    const s = SESSION_DEFS[i]
+    if (h >= s.from && h < s.to) return i
+  }
+  return -1
+}
+
+/** Single-letter hotkeys for every drawing tool (TradingView style). */
+const TOOL_KEYS: Record<string, DrawingTool> = {
+  v: 'cursor',
+  t: 'trend',
+  r: 'ray',
+  e: 'eline',
+  h: 'hline',
+  u: 'vline',
+  x: 'cross',
+  b: 'rect',
+  o: 'ellipse',
+  f: 'fib',
+  a: 'arrow',
+  p: 'brush',
+  n: 'text',
+  m: 'measure',
+  l: 'longpos',
+  s: 'shortpos',
+  k: 'alert',
+}
+
+/* ------------------------------------------------------------- templates */
+const TPL_KEY = 'xauusd-chart-templates-v1'
+
+interface StoredTemplate {
+  id: string
+  name: string
+  objects: {
+    drawings: Drawing[]
+    indicators: Partial<Record<IndicatorId, boolean>>
+    chartType: ChartType
+    scaleMode: ScaleMode
+  }
+}
+
+function loadTemplates(): StoredTemplate[] {
+  try {
+    const raw = window.localStorage.getItem(TPL_KEY)
+    if (!raw) return []
+    const list = JSON.parse(raw) as StoredTemplate[]
+    return Array.isArray(list) ? list.filter((t) => t && typeof t.name === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+function persistTemplates(list: StoredTemplate[]): void {
+  try {
+    window.localStorage.setItem(TPL_KEY, JSON.stringify(list))
+  } catch {
+    /* storage full / unavailable */
+  }
 }
 
 /** Build the price series for the active chart type. */
@@ -295,11 +412,13 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     // pointer listeners always see the live values
     const gestureRef = React.useRef<Gesture | null>(null)
     const dragRef = React.useRef<Drag | null>(null)
+    const redoRef = React.useRef<Drawing[]>([])
+    const draggingRef = React.useRef(false)
 
     const initial = React.useMemo(() => loadChartObjects(sessionId), [sessionId])
 
     const [legend, setLegend] = React.useState<LegendState | null>(null)
-    const [, setTick] = React.useState(0)
+    const [tick, setTick] = React.useState(0)
     const [tool, setTool] = React.useState<DrawingTool>('cursor')
     const [color, setColor] = React.useState<string>(DRAWING_COLORS[0])
     const [drawings, setDrawings] = React.useState<Drawing[]>(() => initial?.drawings ?? [])
@@ -311,9 +430,17 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     const [scaleMode, setScaleMode] = React.useState<ScaleMode>(() => initial?.scaleMode ?? 'normal')
     const [draft, setDraft] = React.useState<Gesture & { to: Pt } | null>(null)
     const [textEdit, setTextEdit] = React.useState<{ id: string; value: string } | null>(null)
+    const [magnet, setMagnet] = React.useState(() => initial?.magnet === true)
+    const [sessions, setSessions] = React.useState(() => initial?.sessions === true)
+    const [vprofile, setVprofile] = React.useState(() => initial?.vprofile === true)
+    const [showTree, setShowTree] = React.useState(false)
+    const [redoCount, setRedoCount] = React.useState(0)
+    const [alertHit, setAlertHit] = React.useState<{ price: number; dir: 'up' | 'down' } | null>(null)
+    const [templates, setTemplates] = React.useState<StoredTemplate[]>(() => loadTemplates())
 
     const chartTypeRef = React.useRef(chartType)
     const seriesTypeRef = React.useRef(chartType)
+    const haRef = React.useRef<Candle[]>([])
 
     // mirrors of state for the once-attached listeners / effects
     const toolRef = React.useRef(tool)
@@ -321,13 +448,15 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     const selectedRef = React.useRef(selectedId)
     const colorRef = React.useRef(color)
     const textEditRef = React.useRef(textEdit)
+    const magnetRef = React.useRef(magnet)
     React.useEffect(() => {
       toolRef.current = tool
       drawingsRef.current = drawings
       selectedRef.current = selectedId
       colorRef.current = color
       textEditRef.current = textEdit
-    }, [tool, drawings, selectedId, color, textEdit])
+      magnetRef.current = magnet
+    }, [tool, drawings, selectedId, color, textEdit, magnet])
 
     const fmt = (v: number) => (Number.isFinite(v) ? v.toFixed(digits) : '—')
 
@@ -394,6 +523,34 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         setTick((t) => t + 1)
       })
     }, [])
+
+    /* --------------------------------------------------------------- magnet */
+    // Snap a point to the nearest bar's open/high/low/close when magnet mode
+    // is on (within ~7 px vertically), TradingView's magnet behavior.
+    const snapPt = React.useCallback(
+      (p: Pt): Pt => {
+        if (!magnetRef.current) return p
+        const bars = barsRef.current
+        const ps = priceSeriesRef.current
+        if (!bars.length || !ps) return p
+        const s = toScreen(p)
+        if (!s) return p
+        const b = bars[barIndex(bars, p.time)]
+        let best: number | null = null
+        let bestD = 7
+        for (const price of [b.open, b.high, b.low, b.close]) {
+          const y = ps.priceToCoordinate(price)
+          if (y == null) continue
+          const d = Math.abs(y - s.y)
+          if (d < bestD) {
+            bestD = d
+            best = price
+          }
+        }
+        return best != null ? { time: b.time, price: best } : p
+      },
+      [toScreen],
+    )
 
     /* ---------------------------------------------------------- geometry sync */
     // lightweight-charts has no price-range subscription: wheeling or dragging
@@ -527,7 +684,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           color: sub.color,
           lineWidth: sub.width,
           crosshairMarkerVisible: false,
-          ...(id === 'rsi'
+          ...(id === 'rsi' || id === 'stoch'
             ? {
                 priceFormat: { type: 'price' as const, precision: 1, minMove: 0.1 },
                 autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 100 } }),
@@ -539,23 +696,26 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         ) as unknown as OscSeriesApi
       })
 
-      if (id === 'rsi') {
+      if (id === 'rsi' || id === 'stoch') {
         const s = series[0]
+        const top = id === 'rsi' ? 70 : 80
+        const bottom = id === 'rsi' ? 30 : 20
+        const col = id === 'rsi' ? '#7e57c2' : '#2962ff'
         s.createPriceLine({
-          price: 70,
-          color: '#7e57c2',
+          price: top,
+          color: col,
           lineStyle: LineStyle.Dashed,
           lineWidth: 1,
           axisLabelVisible: true,
-          title: '70',
+          title: String(top),
         })
         s.createPriceLine({
-          price: 30,
-          color: '#7e57c2',
+          price: bottom,
+          color: col,
           lineStyle: LineStyle.Dashed,
           lineWidth: 1,
           axisLabelVisible: true,
-          title: '30',
+          title: String(bottom),
         })
       }
 
@@ -638,6 +798,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
 
       const type = chartTypeRef.current
       seriesTypeRef.current = type
+      haRef.current = type === 'heikinashi' ? haBars(barsRef.current) : []
       const price = makePriceSeries(chart, type, t, digits, barsRef.current)
 
       const vol = chart.addSeries(HistogramSeries, {
@@ -768,7 +929,12 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         timeScale: { borderColor: t.border },
       })
       const ps = priceSeriesRef.current
-      if (ps && (seriesTypeRef.current === 'candles' || seriesTypeRef.current === 'bars')) {
+      if (
+        ps &&
+        (seriesTypeRef.current === 'candles' ||
+          seriesTypeRef.current === 'bars' ||
+          seriesTypeRef.current === 'heikinashi')
+      ) {
         ps.applyOptions({ upColor: t.up, downColor: t.down, wickUpColor: t.up, wickDownColor: t.down } as never)
       }
       if (barsRef.current.length) {
@@ -817,6 +983,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       const next = makePriceSeries(chart, chartType, t, digits, barsRef.current)
       priceSeriesRef.current = next
       seriesTypeRef.current = chartType
+      haRef.current = chartType === 'heikinashi' ? haBars(barsRef.current) : []
       if (barsRef.current.length) {
         next.setData(priceData(barsRef.current, chartType) as never)
         if (chartType === 'baseline') {
@@ -862,38 +1029,88 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     /* ----------------------------------------------------------- persistence */
     React.useEffect(() => {
       const t = window.setTimeout(() => {
-        const objects: ChartObjects = { v: 1, drawings, indicators, chartType, scaleMode }
+        const objects: ChartObjects = {
+          v: 1,
+          drawings,
+          indicators,
+          chartType,
+          scaleMode,
+          magnet,
+          sessions,
+          vprofile,
+        }
         saveChartObjects(sessionId, objects)
       }, 400)
       return () => window.clearTimeout(t)
-    }, [sessionId, drawings, indicators, chartType, scaleMode])
+    }, [sessionId, drawings, indicators, chartType, scaleMode, magnet, sessions, vprofile])
+
+    /* --------------------------------------------------------------- alerts */
+    React.useEffect(() => {
+      if (!alertHit) return
+      const t = window.setTimeout(() => setAlertHit(null), 4500)
+      return () => window.clearTimeout(t)
+    }, [alertHit])
 
     /* ------------------------------------------------------------ drawing ops */
-    const pushDrawing = React.useCallback((d: Drawing) => {
-      setDrawings((prev) =>
-        prev.length >= MAX_DRAWINGS ? [...prev.slice(-(MAX_DRAWINGS - 1)), d] : [...prev, d],
-      )
+    const clearRedo = React.useCallback(() => {
+      if (redoRef.current.length) {
+        redoRef.current = []
+        setRedoCount(0)
+      }
     }, [])
 
-    const undo = React.useCallback(() => setDrawings((prev) => prev.slice(0, -1)), [])
+    const pushDrawing = React.useCallback(
+      (d: Drawing) => {
+        clearRedo()
+        setDrawings((prev) =>
+          prev.length >= MAX_DRAWINGS ? [...prev.slice(-(MAX_DRAWINGS - 1)), d] : [...prev, d],
+        )
+      },
+      [clearRedo],
+    )
+
+    const undo = React.useCallback(() => {
+      const prev = drawingsRef.current
+      if (!prev.length) return
+      redoRef.current = [...redoRef.current, prev[prev.length - 1]]
+      setRedoCount(redoRef.current.length)
+      setDrawings(prev.slice(0, -1))
+    }, [])
+
+    const redo = React.useCallback(() => {
+      const stack = redoRef.current
+      if (!stack.length) return
+      const d = stack[stack.length - 1]
+      redoRef.current = stack.slice(0, -1)
+      setRedoCount(redoRef.current.length)
+      setDrawings((prev) => [...prev, d])
+    }, [])
 
     const deleteSelected = React.useCallback(() => {
       const id = selectedRef.current
       if (!id) return
+      clearRedo()
       setDrawings((prev) => prev.filter((d) => d.id !== id))
       setSelectedId(null)
-    }, [])
+    }, [clearRedo])
 
     const clearDrawings = React.useCallback(() => {
+      clearRedo()
       setDrawings([])
       setSelectedId(null)
+    }, [clearRedo])
+
+    const toggleHidden = React.useCallback((id: string) => {
+      setDrawings((prev) => prev.map((d) => (d.id === id ? { ...d, hidden: !d.hidden } : d)))
     }, [])
 
     const findHit = React.useCallback(
       (x: number, y: number, geom: Geom): Drawing | null => {
         const list = drawingsRef.current
         for (let i = list.length - 1; i >= 0; i--) {
-          if (hitTestDrawing(list[i], x, y, toScreen, geom.pw, geom.paneH)) return list[i]
+          const d = list[i]
+          if (d.hidden) continue
+          if (hitTestDrawing(d, x, y, toScreen, geom.pw, geom.paneH)) return d
         }
         return null
       },
@@ -905,9 +1122,9 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         orig.map((p) => {
           const s = toScreen(p)
           if (!s) return p
-          return fromScreen(s.x + dx, s.y + dy) ?? p
+          return snapPt(fromScreen(s.x + dx, s.y + dy) ?? p)
         }),
-      [toScreen, fromScreen],
+      [toScreen, fromScreen, snapPt],
     )
 
     /* -------------------------------------------------------- pointer handling */
@@ -938,10 +1155,11 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       if (activeTool !== 'cursor') {
         e.preventDefault()
         e.stopPropagation()
-        const pt = fromScreen(x, y)
-        if (!pt) return
-        if (activeTool === 'hline') {
-          pushDrawing({ id: newDrawingId(), tool: 'hline', points: [pt], color: colorRef.current })
+        const raw = fromScreen(x, y)
+        if (!raw) return
+        const pt = snapPt(raw)
+        if (ONE_POINT_TOOLS.has(activeTool)) {
+          pushDrawing({ id: newDrawingId(), tool: activeTool, points: [pt], color: colorRef.current })
           return
         }
         if (activeTool === 'text') {
@@ -949,6 +1167,11 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           pushDrawing(d)
           setTextEdit({ id: d.id, value: '' })
           setTool('cursor')
+          return
+        }
+        if (activeTool === 'brush') {
+          gestureRef.current = { tool: 'brush', from: pt, color: colorRef.current, pts: [pt] }
+          setDraft({ tool: 'brush', from: pt, to: pt, color: colorRef.current, pts: [pt] })
           return
         }
         gestureRef.current = { tool: activeTool, from: pt, color: colorRef.current }
@@ -984,14 +1207,32 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       const y = e.clientY - rr.top - geom.paneTop
 
       if (g) {
-        const pt = fromScreen(x, y)
-        if (pt) setDraft((prev) => (prev ? { ...prev, to: pt } : { tool: g.tool, from: g.from, to: pt, color: g.color }))
+        const raw = fromScreen(x, y)
+        if (!raw) return
+        const pt = snapPt(raw)
+        if (g.tool === 'brush') {
+          const pts = g.pts ?? [g.from]
+          const last = pts[pts.length - 1]
+          const a = toScreen(last)
+          const b = toScreen(pt)
+          if (a && b && Math.hypot(a.x - b.x, a.y - b.y) >= 4) {
+            g.pts = [...pts, pt]
+            setDraft({ tool: g.tool, from: g.from, to: pt, color: g.color, pts: g.pts })
+          } else {
+            setDraft((prev) => (prev ? { ...prev, to: pt } : prev))
+          }
+          return
+        }
+        setDraft((prev) =>
+          prev ? { ...prev, to: pt } : { tool: g.tool, from: g.from, to: pt, color: g.color },
+        )
         return
       }
       if (!dr) return
       const dx = x - dr.sx
       const dy = y - dr.sy
       if (dx === 0 && dy === 0) return
+      draggingRef.current = true
       setDrawings((prev) =>
         prev.map((d) => (d.id === dr.id ? { ...d, points: translatePoints(dr.orig, dx, dy) } : d)),
       )
@@ -1005,8 +1246,14 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         if (root) {
           const geom = getGeom()
           const rr = root.getBoundingClientRect()
-          const pt = fromScreen(e.clientX - rr.left, e.clientY - rr.top - geom.paneTop)
-          if (pt) {
+          const raw = fromScreen(e.clientX - rr.left, e.clientY - rr.top - geom.paneTop)
+          if (g.tool === 'brush') {
+            const pts = g.pts ?? [g.from]
+            if (pts.length >= 3) {
+              pushDrawing({ id: newDrawingId(), tool: 'brush', points: pts, color: g.color })
+            }
+          } else if (raw) {
+            const pt = snapPt(raw)
             const a = toScreen(g.from)
             const b = toScreen(pt)
             const dist = a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0
@@ -1017,35 +1264,10 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         }
         setDraft(null)
       }
+      if (dragRef.current && draggingRef.current) clearRedo()
+      draggingRef.current = false
       dragRef.current = null
     }
-
-    /* --------------------------------------------------------------- keyboard */
-    React.useEffect(() => {
-      const onKey = (e: KeyboardEvent) => {
-        const el = e.target as HTMLElement | null
-        if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return
-        const key = e.key.toLowerCase()
-        if ((e.ctrlKey || e.metaKey) && key === 'z') {
-          e.preventDefault()
-          undo()
-          return
-        }
-        if (e.key === 'Escape') {
-          gestureRef.current = null
-          setDraft(null)
-          setSelectedId(null)
-          setTool('cursor')
-          return
-        }
-        if ((e.key === 'Delete' || e.key === 'Backspace') && selectedRef.current) {
-          e.preventDefault()
-          deleteSelected()
-        }
-      }
-      window.addEventListener('keydown', onKey)
-      return () => window.removeEventListener('keydown', onKey)
-    }, [undo, deleteSelected])
 
     /* ------------------------------------------------------------------ misc */
     const fitChart = React.useCallback(() => {
@@ -1062,6 +1284,51 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       a.click()
     }, [])
 
+    /* --------------------------------------------------------------- keyboard */
+    React.useEffect(() => {
+      const onKey = (e: KeyboardEvent) => {
+        const el = e.target as HTMLElement | null
+        if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return
+        const key = e.key.toLowerCase()
+        if ((e.ctrlKey || e.metaKey) && key === 'z') {
+          e.preventDefault()
+          undo()
+          return
+        }
+        if ((e.ctrlKey || e.metaKey) && key === 'y') {
+          e.preventDefault()
+          redo()
+          return
+        }
+        if ((e.ctrlKey || e.metaKey) && key === 's') {
+          e.preventDefault()
+          screenshot()
+          return
+        }
+        if (e.key === 'Escape') {
+          gestureRef.current = null
+          setDraft(null)
+          setSelectedId(null)
+          setTool('cursor')
+          return
+        }
+        if ((e.key === 'Delete' || e.key === 'Backspace') && selectedRef.current) {
+          e.preventDefault()
+          deleteSelected()
+          return
+        }
+        if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+          const t = TOOL_KEYS[key]
+          if (t) {
+            e.preventDefault()
+            setTool(t)
+          }
+        }
+      }
+      window.addEventListener('keydown', onKey)
+      return () => window.removeEventListener('keydown', onKey)
+    }, [undo, redo, deleteSelected, screenshot])
+
     const commitTextEdit = () => {
       const te = textEdit
       if (!te) return
@@ -1070,6 +1337,42 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         prev.flatMap((d) => (d.id !== te.id ? [d] : value ? [{ ...d, text: value }] : [])),
       )
       setTextEdit(null)
+    }
+
+    /* ------------------------------------------------------------- templates */
+    const saveTemplate = () => {
+      const name = window.prompt('Template name', `Layout ${templates.length + 1}`)
+      if (!name || !name.trim()) return
+      const tpl: StoredTemplate = {
+        id: `tpl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        name: name.trim(),
+        objects: {
+          drawings: drawingsRef.current.map((d) => ({ ...d })),
+          indicators: { ...indicators },
+          chartType,
+          scaleMode,
+        },
+      }
+      const next = [...templates, tpl]
+      setTemplates(next)
+      persistTemplates(next)
+    }
+
+    const applyTemplate = (id: string) => {
+      const tpl = templates.find((x) => x.id === id)
+      if (!tpl) return
+      clearRedo()
+      setDrawings(tpl.objects.drawings.map((d) => ({ ...d })))
+      setIndicators({ ...tpl.objects.indicators })
+      setChartType(tpl.objects.chartType)
+      setScaleMode(tpl.objects.scaleMode)
+      setSelectedId(null)
+    }
+
+    const deleteTemplate = (id: string) => {
+      const next = templates.filter((x) => x.id !== id)
+      setTemplates(next)
+      persistTemplates(next)
     }
 
     /* ------------------------------------------------------- imperative API */
@@ -1094,6 +1397,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       (): ChartHandle => ({
         setBars(bars: Candle[]) {
           barsRef.current = bars
+          haRef.current = chartTypeRef.current === 'heikinashi' ? haBars(bars) : []
           const ps = priceSeriesRef.current
           const vol = volRef.current
           if (!ps || !vol) return
@@ -1120,20 +1424,58 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         },
         updateBar(bar: Candle) {
           const bars = barsRef.current
-          if (!bars.length) bars.push(bar)
-          else {
-            const last = bars[bars.length - 1]
-            if (bar.time > last.time) bars.push(bar)
-            else bars[bars.length - 1] = bar
+          const barsLenBefore = bars.length
+          const prevClose = barsLenBefore ? bars[barsLenBefore - 1].close : null
+          let appended = false
+          if (!barsLenBefore) {
+            bars.push(bar)
+            appended = true
+          } else {
+            const last = bars[barsLenBefore - 1]
+            if (bar.time > last.time) {
+              bars.push(bar)
+              appended = true
+            } else {
+              bars[barsLenBefore - 1] = bar
+            }
           }
           lastBarRef.current = bar
+
+          // price alerts: fire when the close crosses a drawn alert level
+          if (prevClose != null) {
+            for (const d of drawingsRef.current) {
+              if (d.tool !== 'alert' || d.hidden) continue
+              const price = d.points[0].price
+              if (
+                (prevClose < price && bar.close >= price) ||
+                (prevClose > price && bar.close <= price)
+              ) {
+                setAlertHit({ price, dir: bar.close >= price ? 'up' : 'down' })
+                break
+              }
+            }
+          }
+
           const ps = priceSeriesRef.current
           const vol = volRef.current
           const type = chartTypeRef.current
           if (ps) {
-            ps.update(
-              (type === 'candles' || type === 'bars' ? candleData(bar) : lineData(bar)) as never,
-            )
+            let data: unknown
+            if (type === 'heikinashi') {
+              let ha = haRef.current
+              if (ha.length !== barsLenBefore) {
+                ha = haBars(bars)
+                haRef.current = ha
+              } else if (appended) {
+                ha.push(haOne(bar, ha[ha.length - 1] ?? null))
+              } else if (ha.length) {
+                ha[ha.length - 1] = haOne(bar, ha[ha.length - 2] ?? null)
+              }
+              data = ha.length ? candleData(ha[ha.length - 1]) : candleData(bar)
+            } else {
+              data = type === 'candles' || type === 'bars' ? candleData(bar) : lineData(bar)
+            }
+            ps.update(data as never)
           }
           if (vol) vol.update(histData(bar, volColor(bar, themeRef.current)))
           pushLegendFromBar(bar, false)
@@ -1200,6 +1542,115 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
             <circle key={`h${i}`} cx={p.x} cy={p.y} r={4} fill="#fff" stroke={d.color} strokeWidth={2} />
           ))
         : null
+
+    /** Price → y in pane coordinates (null when off-scale). */
+    const yOf = (price: number): number | null =>
+      priceSeriesRef.current?.priceToCoordinate(price) ?? null
+
+    /* --------------------------------------- session bands + volume profile */
+    const visibleFrom = (() => {
+      const chart = chartRef.current
+      const bars = barsRef.current
+      if (!chart || !bars.length) return null
+      const r = chart.timeScale().getVisibleLogicalRange()
+      if (!r) return null
+      const from = Math.max(0, Math.floor(r.from))
+      const to = Math.min(bars.length - 1, Math.ceil(r.to))
+      return to >= from ? { from, to } : null
+    })()
+    const vrFrom = visibleFrom?.from ?? -1
+    const vrTo = visibleFrom?.to ?? -1
+
+    // Sampling keeps both overlays bounded (~3k iterations) even when the
+    // whole series is visible after fit-content.
+    const SAMPLE = 3000
+
+    const sessionBands = React.useMemo(() => {
+      if (!sessions || vrFrom < 0) return []
+      const chart = chartRef.current
+      const bars = barsRef.current
+      if (!chart) return []
+      const ts = chart.timeScale()
+      const n = vrTo - vrFrom + 1
+      const step = Math.max(1, Math.ceil(n / SAMPLE))
+      const runs: { key: string; sess: number; i0: number; i1: number }[] = []
+      let spacing = 8
+      let prevX: number | null = null
+      for (let i = vrFrom; i <= vrTo; i += step) {
+        const x = ts.timeToCoordinate(toTs(bars[i].time))
+        if (x == null) continue
+        if (prevX != null) spacing = Math.abs(x - prevX) / step
+        prevX = x
+        const s = sessionIndex(bars[i].time)
+        const day = Math.floor(bars[i].time / 86400)
+        const key = `${day}:${s}`
+        const last = runs[runs.length - 1]
+        if (last && last.key === key) last.i1 = i
+        else runs.push({ key, sess: s, i0: i, i1: i })
+      }
+      const half = spacing / 2
+      const out: { x0: number; x1: number; fill: string; label: string; labelColor: string }[] = []
+      for (const r of runs) {
+        if (r.sess < 0) continue
+        const xa = ts.timeToCoordinate(toTs(bars[r.i0].time))
+        const xb = ts.timeToCoordinate(toTs(bars[r.i1].time))
+        if (xa == null || xb == null) continue
+        const def = SESSION_DEFS[r.sess]
+        const x0 = xa - half
+        const x1 = xb + half + (step > 1 ? spacing * (step - 1) : 0)
+        out.push({
+          x0,
+          x1,
+          fill: def.fill,
+          label: x1 - x0 > 52 ? def.name : '',
+          labelColor: def.label,
+        })
+      }
+      return out
+    }, [sessions, tick, vrFrom, vrTo, geom.pw, geom.paneH])
+
+    const volProfile = React.useMemo(() => {
+      if (!vprofile || vrFrom < 0) return []
+      const bars = barsRef.current
+      const ps = priceSeriesRef.current
+      if (!ps) return []
+      const n = vrTo - vrFrom + 1
+      const step = Math.max(1, Math.ceil(n / SAMPLE))
+      let lo = Infinity
+      let hi = -Infinity
+      for (let i = vrFrom; i <= vrTo; i += step) {
+        const b = bars[i]
+        if (b.low < lo) lo = b.low
+        if (b.high > hi) hi = b.high
+      }
+      if (!(hi > lo)) return []
+      const N = 24
+      const span = (hi - lo) / N
+      const buckets = new Array<number>(N).fill(0)
+      for (let i = vrFrom; i <= vrTo; i += step) {
+        const b = bars[i]
+        const a = Math.max(0, Math.min(N - 1, Math.floor((b.low - lo) / span)))
+        const z = Math.max(0, Math.min(N - 1, Math.floor((b.high - lo) / span)))
+        const share = (b.volume * step) / (z - a + 1)
+        for (let k = a; k <= z; k++) buckets[k] += share
+      }
+      let maxV = 0
+      for (const v of buckets) if (v > maxV) maxV = v
+      if (!(maxV > 0)) return []
+      const maxW = Math.min(170, geom.pw * 0.22)
+      const out: { y: number; w: number; h: number }[] = []
+      for (let i = 0; i < N; i++) {
+        if (!buckets[i]) continue
+        const y = ps.priceToCoordinate(lo + (i + 0.5) * span)
+        if (y == null) continue
+        out.push({
+          y,
+          w: (buckets[i] / maxV) * maxW,
+          h: Math.max(2, geom.paneH / N + 1),
+        })
+      }
+      return out
+    }, [vprofile, tick, vrFrom, vrTo, geom.pw, geom.paneH])
 
     const renderShape = (d: Drawing, isDraft = false): React.ReactNode => {
       const p0 = toScreen(d.points[0])
@@ -1329,6 +1780,223 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
             </g>
           )
         }
+
+        case 'vline':
+          return (
+            <g key={key}>
+              <line x1={p0.x} y1={0} x2={p0.x} y2={geom.paneH} {...stroke} />
+              {handles([p0], d)}
+            </g>
+          )
+
+        case 'cross':
+          return (
+            <g key={key}>
+              <line x1={0} y1={p0.y} x2={geom.pw} y2={p0.y} {...stroke} />
+              <line x1={p0.x} y1={0} x2={p0.x} y2={geom.paneH} {...stroke} />
+              {handles([p0], d)}
+            </g>
+          )
+
+        case 'eline': {
+          const p1 = toScreen(d.points[1])
+          if (!p1) return null
+          const [a, b] = lineEnds(p0, p1, geom.pw, geom.paneH)
+          return (
+            <g key={key}>
+              <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} {...stroke} />
+              {handles([p0, p1], d)}
+            </g>
+          )
+        }
+
+        case 'ellipse': {
+          const p1 = toScreen(d.points[1])
+          if (!p1) return null
+          return (
+            <g key={key}>
+              <ellipse
+                cx={(p0.x + p1.x) / 2}
+                cy={(p0.y + p1.y) / 2}
+                rx={Math.abs(p1.x - p0.x) / 2}
+                ry={Math.abs(p1.y - p0.y) / 2}
+                {...stroke}
+              />
+              {handles([p0, p1], d)}
+            </g>
+          )
+        }
+
+        case 'brush': {
+          const pts = d.points
+            .map((p) => toScreen(p))
+            .filter((p): p is XY => p !== null)
+          if (pts.length < 2) return null
+          const path = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x},${p.y}`).join(' ')
+          return (
+            <g key={key}>
+              <path d={path} {...stroke} />
+            </g>
+          )
+        }
+
+        case 'measure': {
+          const p1 = toScreen(d.points[1])
+          if (!p1) return null
+          const bars = barsRef.current
+          const i1 = barIndex(bars, d.points[0].time)
+          const i2 = barIndex(bars, d.points[1].time)
+          const nBars = Math.abs(i2 - i1)
+          const dp = d.points[1].price - d.points[0].price
+          const pct = d.points[0].price ? (dp / d.points[0].price) * 100 : 0
+          const sign = dp >= 0 ? '+' : ''
+          const label = `${sign}${dp.toFixed(digits)} (${sign}${pct.toFixed(2)}%) · ${nBars} bars`
+          const mx = (p0.x + p1.x) / 2
+          const my = (p0.y + p1.y) / 2
+          return (
+            <g key={key}>
+              <line
+                x1={p0.x}
+                y1={p0.y}
+                x2={p1.x}
+                y2={p1.y}
+                stroke={d.color}
+                strokeWidth={2}
+                strokeDasharray="5 3"
+                fill="none"
+              />
+              <rect
+                x={mx - 6}
+                y={my - 22}
+                width={label.length * 5.6 + 12}
+                height={15}
+                rx={3}
+                fill={t.bg}
+                fillOpacity={0.85}
+                stroke={d.color}
+                strokeWidth={1}
+              />
+              <text x={mx} y={my - 11} fontSize={10} fontWeight={600} fill={d.color} textAnchor="middle">
+                {label}
+              </text>
+              {handles([p0, p1], d)}
+            </g>
+          )
+        }
+
+        case 'longpos':
+        case 'shortpos': {
+          const p1 = toScreen(d.points[1])
+          if (!p1) return null
+          const long = d.tool === 'longpos'
+          const entry = d.points[0].price
+          const second = d.points[1].price
+          let stop: number
+          let target: number
+          if (long) {
+            if (second < entry) {
+              stop = second
+              target = entry + 2 * (entry - stop)
+            } else {
+              target = second
+              stop = entry - 2 * (target - entry)
+            }
+          } else {
+            if (second > entry) {
+              stop = second
+              target = entry - 2 * (stop - entry)
+            } else {
+              target = second
+              stop = entry + 2 * (entry - target)
+            }
+          }
+          const yS = yOf(stop)
+          const yT = yOf(target)
+          if (yS == null || yT == null) return null
+          const x = Math.min(p0.x, p1.x)
+          const w = Math.max(10, Math.abs(p1.x - p0.x))
+          const yE = p0.y
+          const profitY0 = Math.min(yE, yT)
+          const profitY1 = Math.max(yE, yT)
+          const lossY0 = Math.min(yE, yS)
+          const lossY1 = Math.max(yE, yS)
+          const pctT = entry ? ((target - entry) / entry) * 100 : 0
+          const pctS = entry ? ((stop - entry) / entry) * 100 : 0
+          const sign = (v: number) => (v >= 0 ? '+' : '')
+          return (
+            <g key={key}>
+              <rect
+                x={x}
+                y={profitY0}
+                width={w}
+                height={Math.max(1, profitY1 - profitY0)}
+                fill="#26a69a"
+                fillOpacity={0.12}
+                stroke="#26a69a"
+                strokeWidth={1}
+                {...dash}
+              />
+              <rect
+                x={x}
+                y={lossY0}
+                width={w}
+                height={Math.max(1, lossY1 - lossY0)}
+                fill="#ef5350"
+                fillOpacity={0.12}
+                stroke="#ef5350"
+                strokeWidth={1}
+                {...dash}
+              />
+              <line x1={x} y1={yE} x2={x + w} y2={yE} stroke={d.color} strokeWidth={1.5} />
+              <text x={x + 5} y={Math.min(profitY1, lossY0) - 4} fontSize={9.5} fontWeight={600} fill="#26a69a" stroke={t.bg} strokeWidth={2.5} paintOrder="stroke">
+                {`TP ${target.toFixed(digits)} (${sign(pctT)}${pctT.toFixed(2)}%)`}
+              </text>
+              <text x={x + 5} y={Math.max(profitY0, lossY1) + 11} fontSize={9.5} fontWeight={600} fill="#ef5350" stroke={t.bg} strokeWidth={2.5} paintOrder="stroke">
+                {`SL ${stop.toFixed(digits)} (${sign(pctS)}${pctS.toFixed(2)}%)`}
+              </text>
+              <text x={x + w / 2} y={yE - 4} fontSize={9.5} fontWeight={700} fill={d.color} textAnchor="middle" stroke={t.bg} strokeWidth={2.5} paintOrder="stroke">
+                {`${long ? 'Long' : 'Short'} · R:R 1:2`}
+              </text>
+              {handles([p0, p1], d)}
+            </g>
+          )
+        }
+
+        case 'alert': {
+          const price = d.points[0].price
+          return (
+            <g key={key}>
+              <line
+                x1={0}
+                y1={p0.y}
+                x2={geom.pw}
+                y2={p0.y}
+                stroke={d.color}
+                strokeWidth={2}
+                strokeDasharray="9 5"
+                fill="none"
+              />
+              <path
+                d={`M2,${p0.y - 6} L14,${p0.y} L2,${p0.y + 6} Z`}
+                fill={d.color}
+                fillOpacity={0.9}
+              />
+              <text
+                x={18}
+                y={p0.y - 5}
+                fontSize={9.5}
+                fontWeight={700}
+                fill={d.color}
+                stroke={t.bg}
+                strokeWidth={2.5}
+                paintOrder="stroke"
+              >
+                {`Alert ${fmt(price)}`}
+              </text>
+              {handles([p0], d)}
+            </g>
+          )
+        }
       }
     }
 
@@ -1352,11 +2020,164 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           className="pointer-events-none absolute left-0 right-0 z-10"
           style={{ top: geom.paneTop, height: geom.paneH, width: '100%' }}
         >
-          {drawings.map((d) => renderShape(d))}
+          {sessionBands.map((b, i) => (
+            <g key={`sb${i}`}>
+              <rect x={b.x0} y={0} width={Math.max(0, b.x1 - b.x0)} height={geom.paneH} fill={b.fill} />
+              {b.label ? (
+                <text x={b.x0 + 4} y={11} fontSize={9} fontWeight={700} fill={b.labelColor}>
+                  {b.label}
+                </text>
+              ) : null}
+            </g>
+          ))}
+          {volProfile.map((b, i) => (
+            <rect
+              key={`vp${i}`}
+              x={geom.pw - b.w}
+              y={b.y - b.h / 2}
+              width={b.w}
+              height={b.h}
+              fill="rgba(41,98,255,0.22)"
+              stroke="rgba(41,98,255,0.45)"
+              strokeWidth={0.5}
+            />
+          ))}
+          {drawings.map((d) => (d.hidden ? null : renderShape(d)))}
           {draft
-            ? renderShape({ id: 'draft', tool: draft.tool, points: [draft.from, draft.to], color: draft.color }, true)
+            ? renderShape(
+                {
+                  id: 'draft',
+                  tool: draft.tool,
+                  points: draft.pts ?? [draft.from, draft.to],
+                  color: draft.color,
+                },
+                true,
+              )
             : null}
         </svg>
+
+        {/* price-alert toast */}
+        {alertHit ? (
+          <div
+            data-chart-ui
+            className={cn(
+              'absolute left-1/2 top-3 z-30 flex -translate-x-1/2 items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold shadow-xl backdrop-blur',
+              alertHit.dir === 'up'
+                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                : 'border-red-500/50 bg-red-500/15 text-red-600 dark:text-red-400',
+            )}
+          >
+            <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round">
+              <path d="M6 16v-5a6 6 0 0112 0v5l2 2H4z" />
+              <path d="M10 21h4" />
+            </svg>
+            {`Alert: ${symbol} crossed ${fmt(alertHit.price)} (${alertHit.dir === 'up' ? 'above' : 'below'})`}
+          </div>
+        ) : null}
+
+        {/* object tree */}
+        {showTree ? (
+          <div
+            data-chart-ui
+            className={cn(
+              'absolute right-1.5 top-12 z-30 w-60 overflow-hidden rounded-lg border shadow-xl backdrop-blur',
+              'border-zinc-200 bg-white/95 dark:border-zinc-700 dark:bg-zinc-900/95',
+            )}
+          >
+            <div className="flex items-center justify-between border-b border-zinc-200 px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">
+              Object tree
+              <button
+                type="button"
+                title="Close object tree"
+                aria-label="Close object tree"
+                onClick={() => setShowTree(false)}
+                className="flex h-4 w-4 items-center justify-center rounded text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+              >
+                <svg viewBox="0 0 24 24" className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={2.5} strokeLinecap="round">
+                  <path d="M6 6l12 12M18 6L6 18" />
+                </svg>
+              </button>
+            </div>
+            <div className="max-h-72 overflow-y-auto px-1 py-1">
+              <div className="px-2 pb-1 text-[10px] font-bold uppercase text-zinc-400 dark:text-zinc-500">
+                Indicators
+              </div>
+              {activeIds.length === 0 ? (
+                <div className="px-2 pb-1.5 text-[11px] text-zinc-400">None</div>
+              ) : (
+                activeIds.map((id) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => toggleIndicator(id)}
+                    className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-xs text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    <span className="h-0.5 w-4 shrink-0 rounded-full" style={{ backgroundColor: INDICATOR_COLOR[id] }} />
+                    <span className="flex-1 truncate">{INDICATOR_LABELS[id]}</span>
+                    <span className="text-[10px] text-zinc-400">on</span>
+                  </button>
+                ))
+              )}
+              <div className="mt-1.5 border-t border-zinc-200 px-2 pb-1 pt-1.5 text-[10px] font-bold uppercase text-zinc-400 dark:border-zinc-700 dark:text-zinc-500">
+                Drawings ({drawings.length})
+              </div>
+              {drawings.length === 0 ? (
+                <div className="px-2 pb-1.5 text-[11px] text-zinc-400">None</div>
+              ) : (
+                [...drawings].reverse().map((d) => (
+                  <div
+                    key={d.id}
+                    className={cn(
+                      'group flex items-center gap-1.5 rounded px-2 py-1 text-xs',
+                      selectedId === d.id
+                        ? 'bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                        : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800',
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSelectedId(d.id)}
+                      className="flex flex-1 items-center gap-2 truncate text-left"
+                    >
+                      <span className="h-2.5 w-2.5 shrink-0 rounded-sm border" style={{ borderColor: d.color, backgroundColor: d.color }} />
+                      <span className="truncate">
+                        {d.tool === 'text' && d.text ? `"${d.text}"` : TOOL_LABELS[d.tool]}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      title={d.hidden ? 'Show' : 'Hide'}
+                      aria-label={d.hidden ? 'Show drawing' : 'Hide drawing'}
+                      onClick={() => toggleHidden(d.id)}
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-zinc-400 hover:bg-zinc-200 hover:text-zinc-700 dark:hover:bg-zinc-700 dark:hover:text-zinc-200"
+                    >
+                      <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth={1.8}>
+                        <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z" />
+                        <circle cx="12" cy="12" r="2.5" />
+                        {d.hidden ? <path d="M4 20L20 4" /> : null}
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      title="Delete"
+                      aria-label="Delete drawing"
+                      onClick={() => {
+                        clearRedo()
+                        setDrawings((prev) => prev.filter((x) => x.id !== d.id))
+                        if (selectedId === d.id) setSelectedId(null)
+                      }}
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-zinc-400 hover:bg-red-100 hover:text-red-600 dark:hover:bg-red-500/20 dark:hover:text-red-400"
+                    >
+                      <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round">
+                        <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13" />
+                      </svg>
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        ) : null}
 
         {/* inline text-note editor */}
         {textEdit && textPos ? (
@@ -1441,6 +2262,8 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           color={color}
           onColor={setColor}
           onUndo={undo}
+          onRedo={redo}
+          canRedo={redoCount > 0}
           onDeleteSelected={deleteSelected}
           onClear={clearDrawings}
           hasSelection={hasSelection}
@@ -1452,6 +2275,18 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           onScaleMode={setScaleMode}
           onFit={fitChart}
           onScreenshot={screenshot}
+          magnet={magnet}
+          onToggleMagnet={() => setMagnet((m) => !m)}
+          sessions={sessions}
+          onToggleSessions={() => setSessions((s) => !s)}
+          vprofile={vprofile}
+          onToggleVprofile={() => setVprofile((v) => !v)}
+          showTree={showTree}
+          onToggleTree={() => setShowTree((s) => !s)}
+          templates={templates.map((x) => ({ id: x.id, name: x.name }))}
+          onSaveTemplate={saveTemplate}
+          onApplyTemplate={applyTemplate}
+          onDeleteTemplate={deleteTemplate}
         />
       </div>
     )

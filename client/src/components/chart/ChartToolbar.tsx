@@ -65,9 +65,32 @@ const ToolIcon: Record<DrawingTool, React.ReactNode> = {
       <circle cx="12" cy="12" r="2" fill="currentColor" stroke="none" />
     </Ico>
   ),
+  eline: (
+    <Ico>
+      <path d="M2 19L22 5" />
+      <circle cx="4" cy="17.2" r="1.6" fill="currentColor" stroke="none" />
+      <circle cx="20" cy="6.8" r="1.6" fill="currentColor" stroke="none" />
+    </Ico>
+  ),
+  vline: (
+    <Ico>
+      <path d="M12 3v18" />
+      <circle cx="12" cy="12" r="2" fill="currentColor" stroke="none" />
+    </Ico>
+  ),
+  cross: (
+    <Ico>
+      <path d="M3 12h18M12 3v18" />
+    </Ico>
+  ),
   rect: (
     <Ico>
       <rect x="4" y="6" width="16" height="12" rx="1" />
+    </Ico>
+  ),
+  ellipse: (
+    <Ico>
+      <ellipse cx="12" cy="12" rx="9" ry="6" />
     </Ico>
   ),
   fib: (
@@ -81,9 +104,41 @@ const ToolIcon: Record<DrawingTool, React.ReactNode> = {
       <path d="M11 5h8v8" />
     </Ico>
   ),
+  brush: (
+    <Ico>
+      <path d="M4 20l4.5-1.2L19 8.3l-3.3-3.3L5.2 15.5z" />
+      <path d="M14.5 6.2l3.3 3.3" />
+    </Ico>
+  ),
   text: (
     <Ico>
       <path d="M5 6V4h14v2M12 4v16M9 20h6" />
+    </Ico>
+  ),
+  measure: (
+    <Ico>
+      <path d="M3 15L15 3l6 6L9 21z" />
+      <path d="M7.5 12.5l2 2M11 9l2 2M14.5 5.5l2 2" />
+    </Ico>
+  ),
+  longpos: (
+    <Ico>
+      <rect x="5" y="4" width="14" height="7" strokeDasharray="3 2" />
+      <rect x="5" y="13" width="14" height="7" />
+      <path d="M3 12.5h18" />
+    </Ico>
+  ),
+  shortpos: (
+    <Ico>
+      <rect x="5" y="4" width="14" height="7" />
+      <rect x="5" y="13" width="14" height="7" strokeDasharray="3 2" />
+      <path d="M3 12.5h18" />
+    </Ico>
+  ),
+  alert: (
+    <Ico>
+      <path d="M6 16v-5a6 6 0 0112 0v5l2 2H4z" />
+      <path d="M10 21h4" />
     </Ico>
   ),
 }
@@ -92,11 +147,20 @@ const ShapeToolOrder: DrawingTool[] = [
   'cursor',
   'trend',
   'ray',
+  'eline',
   'hline',
+  'vline',
+  'cross',
   'rect',
+  'ellipse',
   'fib',
   'arrow',
+  'brush',
   'text',
+  'measure',
+  'longpos',
+  'shortpos',
+  'alert',
 ]
 
 /* ------------------------------------------------------------------ button */
@@ -142,12 +206,19 @@ const menuItem =
 
 /* ----------------------------------------------------------------- toolbar */
 
+export interface TemplateInfo {
+  id: string
+  name: string
+}
+
 export interface ChartToolbarProps {
   tool: DrawingTool
   onTool: (t: DrawingTool) => void
   color: string
   onColor: (c: string) => void
   onUndo: () => void
+  onRedo: () => void
+  canRedo: boolean
   onDeleteSelected: () => void
   onClear: () => void
   hasSelection: boolean
@@ -159,9 +230,21 @@ export interface ChartToolbarProps {
   onScaleMode: (m: ScaleMode) => void
   onFit: () => void
   onScreenshot: () => void
+  magnet: boolean
+  onToggleMagnet: () => void
+  sessions: boolean
+  onToggleSessions: () => void
+  vprofile: boolean
+  onToggleVprofile: () => void
+  showTree: boolean
+  onToggleTree: () => void
+  templates: TemplateInfo[]
+  onSaveTemplate: () => void
+  onApplyTemplate: (id: string) => void
+  onDeleteTemplate: (id: string) => void
 }
 
-type MenuId = 'type' | 'ind' | 'scale'
+type MenuId = 'type' | 'ind' | 'scale' | 'tpl'
 
 export function ChartToolbar(props: ChartToolbarProps) {
   const [menu, setMenu] = React.useState<MenuId | null>(null)
@@ -171,6 +254,8 @@ export function ChartToolbar(props: ChartToolbarProps) {
     color,
     onColor,
     onUndo,
+    onRedo,
+    canRedo,
     onDeleteSelected,
     onClear,
     hasSelection,
@@ -182,6 +267,18 @@ export function ChartToolbar(props: ChartToolbarProps) {
     onScaleMode,
     onFit,
     onScreenshot,
+    magnet,
+    onToggleMagnet,
+    sessions,
+    onToggleSessions,
+    vprofile,
+    onToggleVprofile,
+    showTree,
+    onToggleTree,
+    templates,
+    onSaveTemplate,
+    onApplyTemplate,
+    onDeleteTemplate,
   } = props
 
   const toggleMenu = (id: MenuId) => setMenu((m) => (m === id ? null : id))
@@ -207,7 +304,7 @@ export function ChartToolbar(props: ChartToolbarProps) {
       {/* ------------------------------------------------ left drawing strip */}
       <div
         className={cn(
-          'absolute left-1 top-10 z-20 flex w-8 flex-col items-center gap-0.5 rounded-lg border p-1 shadow-sm backdrop-blur',
+          'absolute left-1 top-10 z-20 flex w-8 max-h-[calc(100%_-_7rem)] flex-col items-center gap-0.5 overflow-y-auto overflow-x-hidden rounded-lg border p-1 shadow-sm backdrop-blur',
           'border-zinc-200/80 bg-white/90 dark:border-zinc-700/70 dark:bg-zinc-900/90',
         )}
       >
@@ -243,6 +340,16 @@ export function ChartToolbar(props: ChartToolbarProps) {
           <Ico>
             <path d="M8 7L4 11l4 4" />
             <path d="M4 11h9a5 5 0 010 10h-3" />
+          </Ico>
+        </ToolBtn>
+        <ToolBtn
+          title="Redo (Ctrl+Y)"
+          onClick={onRedo}
+          className={cn(!canRedo && 'opacity-40')}
+        >
+          <Ico>
+            <path d="M16 7l4 4-4 4" />
+            <path d="M20 11h-9a5 5 0 000 10h3" />
           </Ico>
         </ToolBtn>
         <ToolBtn title="Delete selected (Del)" onClick={onDeleteSelected} className={cn(!hasSelection && 'opacity-40')}>
@@ -302,6 +409,38 @@ export function ChartToolbar(props: ChartToolbarProps) {
             </text>
           </svg>,
         )}
+        <ToolBtn title="Magnet — snap drawings to OHLC" active={magnet} onClick={onToggleMagnet}>
+          <Ico>
+            <path d="M6 4v8a6 6 0 0012 0V4h-4v8a2 2 0 01-4 0V4z" />
+          </Ico>
+        </ToolBtn>
+        <ToolBtn title="Session bands (Asia / London / New York)" active={sessions} onClick={onToggleSessions}>
+          <Ico>
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 7v5l3 2" />
+          </Ico>
+        </ToolBtn>
+        <ToolBtn title="Volume profile (visible range)" active={vprofile} onClick={onToggleVprofile}>
+          <Ico>
+            <path d="M20 5H9M20 9H4M20 13H12M20 17H7" />
+          </Ico>
+        </ToolBtn>
+        <ToolBtn title="Object tree" active={showTree} onClick={onToggleTree}>
+          <Ico>
+            <path d="M9 6h11M9 12h11M9 18h11" />
+            <circle cx="4.5" cy="6" r="1.5" fill="currentColor" stroke="none" />
+            <circle cx="4.5" cy="12" r="1.5" fill="currentColor" stroke="none" />
+            <circle cx="4.5" cy="18" r="1.5" fill="currentColor" stroke="none" />
+          </Ico>
+        </ToolBtn>
+        {clusterBtn(
+          'tpl',
+          'Templates',
+          <Ico>
+            <path d="M4 7h6l2 2h8v10H4z" />
+            <path d="M4 7V5h6l2 2" />
+          </Ico>,
+        )}
         <ToolBtn title="Fit chart content" onClick={onFit}>
           <Ico>
             <path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" />
@@ -358,6 +497,55 @@ export function ChartToolbar(props: ChartToolbarProps) {
                 {SCALE_LABELS[m]}
               </button>
             ))}
+          </div>
+        ) : null}
+
+        {menu === 'tpl' ? (
+          <div className={cn(menuPanel, 'right-0 top-9 min-w-52')}>
+            <button
+              type="button"
+              className={menuItem}
+              onClick={() => {
+                onSaveTemplate()
+                setMenu(null)
+              }}
+            >
+              <span className="text-sm leading-none">＋</span>
+              Save current layout…
+            </button>
+            {templates.length > 0 ? (
+              <div className="my-1 h-px bg-zinc-200 dark:bg-zinc-700" />
+            ) : null}
+            {templates.length === 0 ? (
+              <div className="px-3 py-1.5 text-xs text-zinc-500 dark:text-zinc-400">No templates yet</div>
+            ) : (
+              templates.map((tpl) => (
+                <div key={tpl.id} className="flex items-center gap-1 pr-1">
+                  <button
+                    type="button"
+                    className={cn(menuItem, 'flex-1 truncate')}
+                    onClick={() => {
+                      onApplyTemplate(tpl.id)
+                      setMenu(null)
+                    }}
+                  >
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+                    <span className="flex-1 truncate">{tpl.name}</span>
+                  </button>
+                  <button
+                    type="button"
+                    title={`Delete template "${tpl.name}"`}
+                    aria-label={`Delete template ${tpl.name}`}
+                    onClick={() => onDeleteTemplate(tpl.id)}
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                  >
+                    <svg viewBox="0 0 24 24" className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round">
+                      <path d="M6 6l12 12M18 6L6 18" />
+                    </svg>
+                  </button>
+                </div>
+              ))
+            )}
           </div>
         ) : null}
       </div>
