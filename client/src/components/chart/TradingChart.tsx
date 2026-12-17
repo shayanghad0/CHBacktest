@@ -395,6 +395,51 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       })
     }, [])
 
+    /* ---------------------------------------------------------- geometry sync */
+    // lightweight-charts has no price-range subscription: wheeling or dragging
+    // the price scale changes the mapping without firing any chart event, so
+    // the SVG overlay would stay frozen in screen space. After every scale
+    // interaction a short-lived sampler compares a geometry signature and
+    // re-renders the overlay for as long as the mapping keeps moving.
+    const geomRafRef = React.useRef<number | null>(null)
+
+    const geomSignature = React.useCallback((): string => {
+      const chart = chartRef.current
+      const ps = priceSeriesRef.current
+      if (!chart || !ps) return ''
+      const { paneH } = getGeom()
+      const at = (y: number) => {
+        const p = ps.coordinateToPrice(y)
+        return p == null ? 'n' : p.toFixed(4)
+      }
+      const mid = Math.max(2, Math.round(paneH / 2))
+      const bot = Math.max(3, paneH - 1)
+      const range = chart.timeScale().getVisibleLogicalRange()
+      return `${at(1)}|${at(mid)}|${at(bot)}|${range ? `${range.from.toFixed(3)}:${range.to.toFixed(3)}` : ''}`
+    }, [getGeom])
+
+    const ensureGeomSync = React.useCallback(() => {
+      if (geomRafRef.current !== null) return
+      let sig = geomSignature()
+      let stable = 0
+      let frames = 0
+      const step = () => {
+        frames++
+        const next = geomSignature()
+        if (next !== sig) {
+          sig = next
+          stable = 0
+          bumpTick()
+        } else if (++stable > 10 || frames > 900) {
+          // mapping settled — stop sampling until the next interaction
+          geomRafRef.current = null
+          return
+        }
+        geomRafRef.current = requestAnimationFrame(step)
+      }
+      geomRafRef.current = requestAnimationFrame(step)
+    }, [geomSignature, bumpTick])
+
     /* ------------------------------------------------------------- indicators */
     function setDataForIndicator(id: IndicatorId, state: { arrays: Arrays }, bars: Candle[], entry: IndEntry): void {
       const subs = INDICATOR_SUBS[id]
@@ -666,6 +711,17 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       window.addEventListener('pointermove', onWinMove)
       window.addEventListener('pointerup', onWinUp)
 
+      // scale interactions (wheel zoom, axis drag, double-click reset) do not
+      // emit chart events — watch the geometry while they happen
+      const onGeomActivity = () => ensureGeomSync()
+      const onGeomDrag = (e: PointerEvent) => {
+        if (e.buttons !== 0) ensureGeomSync()
+      }
+      el.addEventListener('wheel', onGeomActivity, { passive: true, capture: true })
+      el.addEventListener('dblclick', onGeomActivity, true)
+      window.addEventListener('pointerdown', onGeomActivity, true)
+      window.addEventListener('pointermove', onGeomDrag, true)
+
       bumpTick()
 
       return () => {
@@ -673,6 +729,14 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         root?.removeEventListener('pointerdown', onRootDown, true)
         window.removeEventListener('pointermove', onWinMove)
         window.removeEventListener('pointerup', onWinUp)
+        el.removeEventListener('wheel', onGeomActivity, true)
+        el.removeEventListener('dblclick', onGeomActivity, true)
+        window.removeEventListener('pointerdown', onGeomActivity, true)
+        window.removeEventListener('pointermove', onGeomDrag, true)
+        if (geomRafRef.current !== null) {
+          cancelAnimationFrame(geomRafRef.current)
+          geomRafRef.current = null
+        }
         chart.remove()
         chartRef.current = null
         priceSeriesRef.current = null
@@ -718,7 +782,8 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       chartRef.current?.applyOptions({
         timeScale: { secondsVisible, timeVisible: true },
       })
-    }, [secondsVisible])
+      bumpTick()
+    }, [secondsVisible, bumpTick])
 
     /* ---------------------------------------------------------- price scale */
     React.useEffect(() => {
@@ -731,7 +796,8 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
             ? PriceScaleMode.Percentage
             : PriceScaleMode.Normal
       chart.priceScale('right').applyOptions({ mode })
-    }, [scaleMode])
+      bumpTick()
+    }, [scaleMode, bumpTick])
 
     /* ------------------------------------------------------------ chart type */
     React.useEffect(() => {
@@ -851,6 +917,18 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       if (textEditRef.current) return
       const root = rootRef.current
       if (!root) return
+      // the price/time axes are not part of the drawing canvas — a click there
+      // belongs to the chart's own scale handling, never to a drawing tool
+      const chart = chartRef.current
+      if (chart && target) {
+        try {
+          const row = chart.panes()[0]?.getHTMLElement() as HTMLTableRowElement | null
+          const paneCell = row && typeof row.cells !== 'undefined' ? row.cells[1] : null
+          if (paneCell && !paneCell.contains(target)) return
+        } catch {
+          /* panes not ready yet — fall through */
+        }
+      }
       const geom = getGeom()
       const rr = root.getBoundingClientRect()
       const x = e.clientX - rr.left
@@ -970,7 +1048,10 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     }, [undo, deleteSelected])
 
     /* ------------------------------------------------------------------ misc */
-    const fitChart = React.useCallback(() => chartRef.current?.timeScale().fitContent(), [])
+    const fitChart = React.useCallback(() => {
+      chartRef.current?.timeScale().fitContent()
+      ensureGeomSync()
+    }, [ensureGeomSync])
 
     const screenshot = React.useCallback(() => {
       const canvas = chartRef.current?.takeScreenshot(false, false)

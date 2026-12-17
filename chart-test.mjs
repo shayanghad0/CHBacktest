@@ -1,6 +1,7 @@
 // E2E test for the TradingView-style chart tools:
 //   drawing tools (trend / hline) + undo, indicator toggles (SMA / RSI panes),
-//   chart type switch, price-scale mode, screenshot button, per-session persistence
+//   chart type switch, price-scale mode, screenshot button, per-session persistence,
+//   overlay sync when the price scale is zoomed/dragged
 import fs from 'node:fs'
 
 const DEBUG_PORT = 9222
@@ -203,6 +204,73 @@ try {
   check('SMA chip survived reload', await evaluate(`document.body.textContent.includes('SMA 20')`))
   check('RSI chip survived reload', await evaluate(`document.body.textContent.includes('RSI 14')`))
   await shot('chart-6-after-reload')
+
+  // 9b. overlay must track price-scale changes (drag on the price axis,
+  //     then double-click to reset autoscale and confirm it comes back).
+  //     The drawing tool stays active on purpose: clicks on the price axis
+  //     must NOT create stray drawings.
+  await clickTitle('Clear all drawings')
+  await sleep(300)
+  const readLineY = () =>
+    evaluate(`(() => { const ls = document.querySelectorAll('svg.pointer-events-none line'); const l = ls[ls.length - 1]; return l ? Number(l.getAttribute('y1')) : null })()`)
+  await clickTitle('Horizontal line')
+  await evaluate(`(() => {
+    const root = document.querySelector('canvas')?.parentElement?.parentElement
+    const r = root.getBoundingClientRect()
+    const x = r.left + r.width * 0.5, y = r.top + r.height * 0.55
+    const ev = (type) => new PointerEvent(type, { clientX: x, clientY: y, pointerId: 1, isPrimary: true, bubbles: true, cancelable: true, button: 0 })
+    ;(document.elementFromPoint(x, y) || root).dispatchEvent(ev('pointerdown'))
+    window.dispatchEvent(ev('pointerup'))
+    return true
+  })()`)
+  await sleep(400)
+  const y0 = await readLineY()
+  const count0 = await shapeLines()
+  check('fresh hline drawn on-pane after reload', y0 !== null && y0 > 0 && count0 === 1)
+  const axis = await evaluate(`(() => {
+    const chart = document.querySelector('.tv-lightweight-charts')
+    if (!chart) return null
+    const cr = chart.getBoundingClientRect()
+    const cands = [...chart.querySelectorAll('div, canvas')]
+      .map(e => ({ r: e.getBoundingClientRect() }))
+      .filter(({ r }) => r.width > 2 && r.width < 120 && r.height > 60 && r.right >= cr.right - 3)
+      .sort((a, b) => b.r.left - a.r.left)
+    if (!cands.length) return null
+    const { r } = cands[0]
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+  })()`)
+  check('right price scale located', Boolean(axis))
+  if (axis) {
+    // drag the price axis up → scale changes → overlay must follow
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: axis.x, y: axis.y })
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: axis.x, y: axis.y, button: 'left', buttons: 1, clickCount: 1 })
+    for (let i = 1; i <= 8; i++) {
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: axis.x, y: axis.y - i * 8, button: 'left', buttons: 1 })
+      await sleep(40)
+    }
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: axis.x, y: axis.y - 64, button: 'left', buttons: 0, clickCount: 1 })
+    await sleep(700)
+  }
+  const y1 = await readLineY()
+  check(`drawing tracks price-scale drag (y ${y0?.toFixed(1)} → ${y1?.toFixed(1)})`,
+    y0 !== null && y1 !== null && Math.abs(y1 - y0) > 4)
+  check('no stray drawings from price-axis drag', (await shapeLines()) === count0)
+  await shot('chart-7-price-zoom-sync')
+  if (axis) {
+    // double-click the axis → autoscale resets → drawing returns to y0
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: axis.x, y: axis.y })
+    for (const clickCount of [1, 2]) {
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: axis.x, y: axis.y, button: 'left', buttons: 1, clickCount })
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: axis.x, y: axis.y, button: 'left', buttons: 0, clickCount })
+      await sleep(80)
+    }
+    await sleep(700)
+  }
+  const y2 = await readLineY()
+  check(`autoscale reset restores drawing position (y ${y2?.toFixed(1)})`,
+    y0 !== null && y2 !== null && Math.abs(y2 - y0) <= 3)
+  check('no stray drawings from axis double-click', (await shapeLines()) === count0)
+  await shot('chart-8-autoscale-reset')
 
   // 10. clear all drawings works
   await clickTitle('Clear all drawings')
