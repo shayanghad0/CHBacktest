@@ -18,7 +18,7 @@ import {
   type ScaleMode,
   type ShapeTool,
 } from './drawings'
-import { ALL_INDICATORS, INDICATOR_COLOR, INDICATOR_LABELS, type IndicatorId } from './indicators'
+import { ALL_INDICATORS, type IndicatorId } from './indicators'
 import { cn } from '@/lib/utils'
 
 /* ------------------------------------------------------------------- icons */
@@ -226,6 +226,10 @@ export interface ChartToolbarProps {
   onChartType: (t: ChartType) => void
   indicators: Partial<Record<IndicatorId, boolean>>
   onToggleIndicator: (id: IndicatorId) => void
+  /** Live indicator label from its current settings (`SMA 50`, …). */
+  labelFor: (id: IndicatorId) => string
+  /** Live indicator color (respects the session override). */
+  colorFor: (id: IndicatorId) => string
   scaleMode: ScaleMode
   onScaleMode: (m: ScaleMode) => void
   onFit: () => void
@@ -265,6 +269,8 @@ export function ChartToolbar(props: ChartToolbarProps) {
     onChartType,
     indicators,
     onToggleIndicator,
+    labelFor,
+    colorFor,
     scaleMode,
     onScaleMode,
     onFit,
@@ -500,9 +506,9 @@ export function ChartToolbar(props: ChartToolbarProps) {
               <button key={id} type="button" className={menuItem} onClick={() => onToggleIndicator(id)}>
                 <span
                   className="h-0.5 w-4 shrink-0 rounded-full"
-                  style={{ backgroundColor: INDICATOR_COLOR[id] }}
+                  style={{ backgroundColor: colorFor(id) }}
                 />
-                <span className="flex-1">{INDICATOR_LABELS[id]}</span>
+                <span className="flex-1">{labelFor(id)}</span>
                 <span
                   className={cn(
                     'h-3.5 w-3.5 rounded border text-[9px] leading-[13px]',

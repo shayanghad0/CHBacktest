@@ -66,12 +66,15 @@ import {
 import {
   ALL_INDICATORS,
   INDICATOR_COLOR,
-  INDICATOR_LABELS,
+  INDICATOR_PARAMS,
   INDICATOR_SUBS,
+  IND_COLOR_PALETTE,
   computeAt,
   computeFull,
+  indicatorLabel,
   isOscillator,
   primaryKey,
+  resolveParams,
   valueAt,
   type Arrays,
   type IndicatorId,
@@ -464,6 +467,13 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     const [indicators, setIndicators] = React.useState<Partial<Record<IndicatorId, boolean>>>(
       () => initial?.indicators ?? {},
     )
+    const [indParams, setIndParams] = React.useState<Partial<Record<IndicatorId, Record<string, number>>>>(
+      () => initial?.indParams ?? {},
+    )
+    const [indColors, setIndColors] = React.useState<Partial<Record<IndicatorId, string>>>(
+      () => initial?.indColors ?? {},
+    )
+    const [indSettings, setIndSettings] = React.useState<IndicatorId | null>(null)
     const [scaleMode, setScaleMode] = React.useState<ScaleMode>(() => initial?.scaleMode ?? 'normal')
     const [draft, setDraft] = React.useState<Gesture & { to: Pt } | null>(null)
     const [textEdit, setTextEdit] = React.useState<{ id: string; value: string } | null>(null)
@@ -487,6 +497,8 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     const colorRef = React.useRef(color)
     const textEditRef = React.useRef(textEdit)
     const magnetRef = React.useRef(magnet)
+    const indParamsRef = React.useRef(indParams)
+    const indColorsRef = React.useRef(indColors)
     React.useEffect(() => {
       toolRef.current = tool
       drawingsRef.current = drawings
@@ -494,9 +506,18 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       colorRef.current = color
       textEditRef.current = textEdit
       magnetRef.current = magnet
-    }, [tool, drawings, selectedId, color, textEdit, magnet])
+      indParamsRef.current = indParams
+      indColorsRef.current = indColors
+    }, [tool, drawings, selectedId, color, textEdit, magnet, indParams, indColors])
 
     const fmt = (v: number) => (Number.isFinite(v) ? v.toFixed(digits) : '—')
+
+    /** Live indicator label built from the session's settings (`SMA 50`, …). */
+    const indLabel = (id: IndicatorId) => indicatorLabel(id, indParams[id])
+    /** Live indicator color — session override falls back to the default. */
+    const indColor = (id: IndicatorId) => indColors[id] ?? INDICATOR_COLOR[id]
+    /** Resolved parameters for compute paths (reads the mirror ref, safe in callbacks). */
+    const indParamsFor = (id: IndicatorId) => resolveParams(id, indParamsRef.current[id])
 
     /* ---------------------------------------------------------------- geometry */
     const getGeom = React.useCallback((): Geom => {
@@ -670,12 +691,12 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       const canAppend = state.lastTime !== null && lastTime > state.lastTime && len === n - 1
       if (!canRefresh && !canAppend) {
         // out of sync (seek without setBars) — resync from scratch
-        state.arrays = computeFull(id, bars)
+        state.arrays = computeFull(id, bars, indParamsFor(id))
         state.lastTime = lastTime
         setDataForIndicator(id, state, bars, entry)
         return
       }
-      computeAt(id, state.arrays, bars, n - 1)
+      computeAt(id, state.arrays, bars, n - 1, indParamsFor(id))
       state.lastTime = lastTime
       const vals = valueAt(id, state.arrays, n - 1)
       const time = toTs(lastTime)
@@ -696,6 +717,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       const chart = chartRef.current
       if (!chart || activeIndRef.current.has(id)) return
       const subs = INDICATOR_SUBS[id]
+      const primary = primaryKey(id)
       let pane: IPaneApi<Time> | null = null
       let paneIndex: number | undefined
       if (isOscillator(id)) {
@@ -719,7 +741,8 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         }
         const opts = {
           ...common,
-          color: sub.color,
+          // the session color override applies to the indicator's primary line
+          color: sub.key === primary ? (indColorsRef.current[id] ?? sub.color) : sub.color,
           lineWidth: sub.width,
           crosshairMarkerVisible: false,
           ...(id === 'rsi' || id === 'stoch'
@@ -759,7 +782,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
 
       const bars = barsRef.current
       const state = {
-        arrays: computeFull(id, bars),
+        arrays: computeFull(id, bars, indParamsFor(id)),
         lastTime: bars.length ? bars[bars.length - 1].time : null,
       }
       indStateRef.current.set(id, state)
@@ -1068,6 +1091,35 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [indicators])
 
+    /* recompute active indicators when their settings change */
+    React.useEffect(() => {
+      if (!chartRef.current) return
+      const bars = barsRef.current
+      for (const id of ALL_INDICATORS) {
+        const entry = activeIndRef.current.get(id)
+        const state = indStateRef.current.get(id)
+        if (!entry || !state) continue
+        state.arrays = computeFull(id, bars, resolveParams(id, indParams[id]))
+        state.lastTime = bars.length ? bars[bars.length - 1].time : null
+        setDataForIndicator(id, state, bars, entry)
+      }
+      bumpTick()
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [indParams])
+
+    /* repaint the primary line when the session color override changes */
+    React.useEffect(() => {
+      for (const id of ALL_INDICATORS) {
+        const entry = activeIndRef.current.get(id)
+        if (!entry) continue
+        const subs = INDICATOR_SUBS[id]
+        const pi = subs.findIndex((s) => s.key === primaryKey(id))
+        if (pi < 0 || subs[pi].kind !== 'line') continue
+        entry.series[pi]?.applyOptions({ color: indColors[id] ?? subs[pi].color })
+      }
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [indColors])
+
     /* ----------------------------------------------------------- persistence */
     React.useEffect(() => {
       const t = window.setTimeout(() => {
@@ -1075,6 +1127,8 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           v: 1,
           drawings,
           indicators,
+          indParams,
+          indColors,
           chartType,
           scaleMode,
           magnet,
@@ -1084,7 +1138,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         saveChartObjects(sessionId, objects)
       }, 400)
       return () => window.clearTimeout(t)
-    }, [sessionId, drawings, indicators, chartType, scaleMode, magnet, sessions, vprofile])
+    }, [sessionId, drawings, indicators, indParams, indColors, chartType, scaleMode, magnet, sessions, vprofile])
 
     /* --------------------------------------------------------------- alerts */
     React.useEffect(() => {
@@ -1436,6 +1490,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           setSelectedId(null)
           setTool('cursor')
           setCtx(null)
+          setIndSettings(null)
           return
         }
         if ((e.key === 'Delete' || e.key === 'Backspace') && selectedRef.current) {
@@ -1542,7 +1597,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
             const entry = activeIndRef.current.get(id)
             const state = indStateRef.current.get(id)
             if (!entry || !state) continue
-            state.arrays = computeFull(id, bars)
+            state.arrays = computeFull(id, bars, indParamsFor(id))
             state.lastTime = bars.length ? bars[bars.length - 1].time : null
             setDataForIndicator(id, state, bars, entry)
           }
@@ -2257,16 +2312,32 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
                 <div className="px-2 pb-1.5 text-[11px] text-zinc-400">None</div>
               ) : (
                 activeIds.map((id) => (
-                  <button
+                  <div
                     key={id}
-                    type="button"
-                    onClick={() => toggleIndicator(id)}
-                    className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-xs text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                    className="flex items-center gap-1 rounded px-2 py-1 text-xs text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
                   >
-                    <span className="h-0.5 w-4 shrink-0 rounded-full" style={{ backgroundColor: INDICATOR_COLOR[id] }} />
-                    <span className="flex-1 truncate">{INDICATOR_LABELS[id]}</span>
-                    <span className="text-[10px] text-zinc-400">on</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleIndicator(id)}
+                      className="flex flex-1 items-center gap-2 truncate text-left"
+                    >
+                      <span className="h-0.5 w-4 shrink-0 rounded-full" style={{ backgroundColor: indColor(id) }} />
+                      <span className="flex-1 truncate">{indLabel(id)}</span>
+                      <span className="text-[10px] text-zinc-400">on</span>
+                    </button>
+                    <button
+                      type="button"
+                      title="Indicator settings"
+                      aria-label="Indicator settings"
+                      onClick={() => setIndSettings(id)}
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-zinc-400 hover:bg-zinc-200 hover:text-zinc-700 dark:hover:bg-zinc-700 dark:hover:text-zinc-200"
+                    >
+                      <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                        <circle cx="12" cy="12" r="3" />
+                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                      </svg>
+                    </button>
+                  </div>
                 ))
               )}
               <div className="mt-1.5 border-t border-zinc-200 px-2 pb-1 pt-1.5 text-[10px] font-bold uppercase text-zinc-400 dark:border-zinc-700 dark:text-zinc-500">
@@ -2491,23 +2562,29 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
               </div>
             ) : null}
             {activeIds.length > 0 && legend ? (
-              <div className="legend-inds flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-zinc-500/20 pt-1">
+              <div className="legend-inds pointer-events-auto flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-zinc-500/20 pt-1">
                 {activeIds.map((id) => {
                   const st = indStateRef.current.get(id)
                   const vals = st && legendIdx >= 0 ? valueAt(id, st.arrays, legendIdx) : null
+                  const subs = INDICATOR_SUBS[id]
                   return (
                     <span key={id} className="flex items-baseline gap-1.5">
-                      <span
-                        style={{ color: INDICATOR_COLOR[id] }}
-                        className="font-sans text-[10px] font-semibold tracking-wide"
+                      <button
+                        type="button"
+                        title="Indicator settings"
+                        data-chart-ui
+                        onClick={() => setIndSettings(id)}
+                        style={{ color: indColor(id) }}
+                        className="font-sans text-[10px] font-semibold tracking-wide hover:underline"
                       >
-                        {INDICATOR_LABELS[id]}
-                      </span>
+                        {indLabel(id)}
+                      </button>
                       {vals ? (
                         <span className="flex items-baseline gap-1.5 tabular-nums">
-                          {INDICATOR_SUBS[id].map((sub) => (
+                          {subs.map((sub) => (
                             <span key={sub.key} className={t.label}>
-                              {sub.title} {fmtInd(vals[sub.key])}
+                              {subs.length > 1 ? `${sub.title} ` : ''}
+                              {fmtInd(vals[sub.key])}
                             </span>
                           ))}
                         </span>
@@ -2521,10 +2598,10 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
                 {activeIds.map((id) => (
                   <span
                     key={id}
-                    style={{ color: INDICATOR_COLOR[id] }}
+                    style={{ color: indColor(id) }}
                     className="font-sans text-[10px] font-semibold tracking-wide"
                   >
-                    {INDICATOR_LABELS[id]}
+                    {indLabel(id)}
                   </span>
                 ))}
               </div>
@@ -2584,6 +2661,125 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           </>
         ) : null}
 
+        {/* indicator settings dialog (TradingView gear) */}
+        {indSettings ? (
+          <>
+            <div
+              data-chart-ui
+              className="fixed inset-0 z-40 bg-black/10 dark:bg-black/30"
+              onPointerDown={() => setIndSettings(null)}
+            />
+            <div
+              data-chart-ui
+              role="dialog"
+              aria-label={`${indLabel(indSettings)} settings`}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setIndSettings(null)
+                }
+              }}
+              className="fixed left-1/2 top-1/2 z-50 w-72 -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-lg border border-zinc-200 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
+            >
+              <div className="flex items-center justify-between border-b border-zinc-200 px-3 py-2 text-xs font-semibold text-zinc-700 dark:border-zinc-700 dark:text-zinc-200">
+                {indLabel(indSettings)}
+                <button
+                  type="button"
+                  title="Close settings"
+                  aria-label="Close settings"
+                  onClick={() => setIndSettings(null)}
+                  className="flex h-4 w-4 items-center justify-center rounded text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                >
+                  <svg viewBox="0 0 24 24" className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={2.5} strokeLinecap="round">
+                    <path d="M6 6l12 12M18 6L6 18" />
+                  </svg>
+                </button>
+              </div>
+              <div className="space-y-2 px-3 py-3">
+                {INDICATOR_PARAMS[indSettings].map((def) => (
+                  <label key={def.key} className="flex items-center justify-between gap-3 text-xs">
+                    <span className="text-zinc-600 dark:text-zinc-300">{def.label}</span>
+                    <input
+                      type="number"
+                      data-chart-ui
+                      aria-label={def.label}
+                      min={def.min}
+                      max={def.max}
+                      step={def.step}
+                      value={indParams[indSettings]?.[def.key] ?? def.def}
+                      onChange={(e) => {
+                        const raw = e.target.value
+                        if (raw === '') return // allow clearing while typing
+                        const v = Number(raw)
+                        if (!Number.isFinite(v)) return
+                        const clamped = Math.min(def.max, Math.max(def.min, v))
+                        setIndParams((prev) => ({
+                          ...prev,
+                          [indSettings]: { ...prev[indSettings], [def.key]: clamped },
+                        }))
+                      }}
+                      className="w-20 rounded border border-zinc-300 bg-white px-1.5 py-1 text-right text-xs tabular-nums text-zinc-800 outline-none focus:border-blue-500 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100"
+                    />
+                  </label>
+                ))}
+                {INDICATOR_PARAMS[indSettings].length === 0 ? (
+                  <div className="text-xs text-zinc-400">No editable parameters</div>
+                ) : null}
+                <div className="pt-1">
+                  <div className="pb-1.5 text-xs text-zinc-600 dark:text-zinc-300">Color</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {IND_COLOR_PALETTE.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        title={`Indicator color ${c}`}
+                        aria-label={`Indicator color ${c}`}
+                        onClick={() => setIndColors((prev) => ({ ...prev, [indSettings]: c }))}
+                        className={cn(
+                          'h-5 w-5 rounded-full border-2 transition-transform hover:scale-110',
+                          indColor(indSettings) === c
+                            ? 'border-zinc-800 dark:border-zinc-100'
+                            : 'border-transparent',
+                        )}
+                        style={{ backgroundColor: c }}
+                      />
+                    ))}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center justify-between border-t border-zinc-200 px-3 py-2 dark:border-zinc-700">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const id = indSettings
+                    setIndParams((prev) => {
+                      const next = { ...prev }
+                      delete next[id]
+                      return next
+                    })
+                    setIndColors((prev) => {
+                      const next = { ...prev }
+                      delete next[id]
+                      return next
+                    })
+                  }}
+                  className="text-xs text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                >
+                  Reset
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIndSettings(null)}
+                  className="rounded bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-500"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          </>
+        ) : null}
+
         <ChartToolbar
           tool={tool}
           onTool={setTool}
@@ -2599,6 +2795,8 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           onChartType={setChartType}
           indicators={indicators}
           onToggleIndicator={toggleIndicator}
+          labelFor={indLabel}
+          colorFor={indColor}
           scaleMode={scaleMode}
           onScaleMode={setScaleMode}
           onFit={fitChart}

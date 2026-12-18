@@ -122,6 +122,10 @@ export interface ChartObjects {
   v: 1
   drawings: Drawing[]
   indicators: Partial<Record<IndicatorId, boolean>>
+  /** Per-indicator settings overrides (periods etc.), keyed by indicator id. */
+  indParams?: Partial<Record<IndicatorId, Record<string, number>>>
+  /** Per-indicator line color overrides, keyed by indicator id. */
+  indColors?: Partial<Record<IndicatorId, string>>
   chartType: ChartType
   scaleMode: ScaleMode
   /** Snap drawings to OHLC. */
@@ -154,6 +158,8 @@ export function loadChartObjects(sessionId?: string): ChartObjects | null {
       v: 1,
       drawings: o.drawings,
       indicators: o.indicators ?? {},
+      indParams: o.indParams && typeof o.indParams === 'object' ? o.indParams : {},
+      indColors: o.indColors && typeof o.indColors === 'object' ? o.indColors : {},
       chartType: CHART_TYPES.includes(o.chartType as ChartType) ? (o.chartType as ChartType) : 'candles',
       scaleMode: o.scaleMode === 'log' || o.scaleMode === 'percent' ? o.scaleMode : 'normal',
       magnet: o.magnet === true,

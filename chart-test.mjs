@@ -625,6 +625,86 @@ try {
     await evaluate(`document.body.textContent.includes('Reset chart view') === false`))
   await shot('chart-13-interaction')
 
+  // 14. indicator depth: new indicators, settings dialog, persistence
+  await clickTitle('Indicators')
+  await sleep(250)
+  await clickText('button', 'Ichimoku 9 26 52')
+  await sleep(350)
+  await clickText('button', 'ADX 14')
+  await sleep(350)
+  await clickTitle('Indicators') // close menu
+  await sleep(300)
+  check('Ichimoku + ADX toggled on',
+    await evaluate(`document.body.textContent.includes('Ichimoku 9 26 52') && document.body.textContent.includes('ADX 14')`))
+
+  // make sure the legend data window is present, then open SMA settings
+  await evaluate(`(() => {
+    const x = window.innerWidth * 0.5, y = window.innerHeight * 0.45
+    const el = document.elementFromPoint(x, y)
+    if (!el) return false
+    const opts = { clientX: x, clientY: y, pointerId: 1, isPrimary: true, bubbles: true, cancelable: true }
+    el.dispatchEvent(new PointerEvent('pointermove', opts))
+    el.dispatchEvent(new MouseEvent('mousemove', opts))
+    return true
+  })()`)
+  await sleep(400)
+  const openedSettings = await evaluate(`(() => {
+    const btn = document.querySelector('.legend-inds button[title="Indicator settings"]')
+    if (!btn) return false
+    btn.click()
+    return true
+  })()`)
+  await sleep(300)
+  check(`legend settings button opens the dialog (${openedSettings})`, openedSettings === true)
+  check('settings dialog shows a period input',
+    await evaluate(`!!document.querySelector('[role=dialog] input[type=number]')`))
+
+  // change SMA length 20 → 50 and verify the live label follows
+  const setNumber = await evaluate(`(() => {
+    const el = document.querySelector('[role=dialog] input[type=number]')
+    if (!el) return false
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+    setter.call(el, '50')
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+    return true
+  })()`)
+  await sleep(500)
+  const legendSma = await evaluate(`(() => {
+    const el = document.querySelector('.legend-inds')
+    return el ? el.textContent : null
+  })()`)
+  check(`SMA length change relabels the legend (${(legendSma || '').slice(0, 24)}…)`,
+    setNumber === true && !!legendSma && legendSma.includes('SMA 50'))
+
+  // pick a color override
+  const swatchOk = await evaluate(`(() => {
+    const el = document.querySelector('[role=dialog] button[title="Indicator color #ef5350"]')
+    if (!el) return false
+    el.click()
+    return true
+  })()`)
+  await sleep(300)
+  check(`color swatch picked (${swatchOk})`, swatchOk === true)
+
+  // settings persist to the session store
+  await sleep(700)
+  const storedInd = await evaluate(`(() => {
+    const k = Object.keys(localStorage).find(k => k.startsWith('xauusd-chart-objects-v1'))
+    if (!k) return null
+    const o = JSON.parse(localStorage.getItem(k))
+    return { params: o.indParams ?? null, colors: o.indColors ?? null }
+  })()`)
+  check(`indicator settings persisted (period ${storedInd?.params?.sma?.period}, colors ${Object.keys(storedInd?.colors ?? {}).length})`,
+    storedInd?.params?.sma?.period === 50 && Object.keys(storedInd?.colors ?? {}).length >= 1)
+
+  // Escape closes the dialog
+  await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
+  await sleep(300)
+  check('settings dialog closed on Escape',
+    await evaluate(`document.querySelector('[role=dialog]') === null`))
+  await shot('chart-14-indicator-settings')
+
   check('no runtime errors', errors.length === 0)
 } catch (e) {
   console.error('TEST ERROR:', e.message)
