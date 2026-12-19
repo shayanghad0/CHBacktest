@@ -68,9 +68,9 @@ const shot = async (name) => {
   console.log(`  screenshot → screenshots/${name}.png`)
 }
 const results = []
-const check = (label, ok) => {
+const check = (label, ok, extra = '') => {
   results.push([label, ok])
-  console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${label}`)
+  console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${label}${extra ? `  [${extra}]` : ''}`)
 }
 const clickText = (tag, text) =>
   evaluate(`(() => { const el = [...document.querySelectorAll('${tag}')].find(e => e.textContent.trim().includes('${text}')); if (el) { el.click(); return true } return false })()`)
@@ -146,6 +146,77 @@ const dragOnChart = (fx1, fy1, fx2, fy2) =>
     window.dispatchEvent(mk('pointerup', x2, y2))
     return true
   })()`)
+
+/** Drag with absolute viewport coordinates (shift-zone section needs exact px). */
+const dragAbs = (x1, y1, x2, y2) =>
+  evaluate(`(() => {
+    const mk = (type, x, y) => new PointerEvent(type, {
+      clientX: x, clientY: y, pointerId: 1, isPrimary: true,
+      bubbles: true, cancelable: true, button: 0, buttons: type === 'pointerup' ? 0 : 1,
+    })
+    const target = document.elementFromPoint(${x1}, ${y1}) || document.body
+    target.dispatchEvent(mk('pointerdown', ${x1}, ${y1}))
+    for (let i = 1; i <= 6; i++) {
+      const t = i / 6
+      window.dispatchEvent(mk('pointermove', ${x1} + (${x2} - ${x1}) * t, ${y1} + (${y2} - ${y1}) * t))
+    }
+    window.dispatchEvent(mk('pointerup', ${x2}, ${y2}))
+    return true
+  })()`)
+
+/** Move the replay position slider (same events as the UI's own seeks). */
+const seekTo = (cursor) =>
+  evaluate(`(() => {
+    const el = document.querySelector('input[aria-label="Replay position"]')
+    if (!el) return false
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+    setter.call(el, ${cursor})
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+    return true
+  })()`)
+
+/** Chart/overlay geometry: plot width, last bar x, overlay rect, cursor. */
+const chartGeo = () =>
+  evaluate(`(() => {
+    const svg = document.querySelector('svg.pointer-events-none')
+    const sr = svg.getBoundingClientRect()
+    const root = document.querySelector('div.relative.min-h-0')
+    const rr = root.getBoundingClientRect()
+    const ts = window.__xauChart.timeScale()
+    const bars = window.__xauSeries.data()
+    const last = bars[bars.length - 1]
+    return { svgW: sr.width, svgTop: sr.top, svgH: sr.height, rootL: rr.left,
+             pw: ts.width(), bars: bars.length, lastTime: last.time,
+             lastX: ts.timeToCoordinate(last.time),
+             cursor: Number(document.querySelector('input[aria-label="Replay position"]').value) }
+  })()`)
+
+/** Newest line element in the drawing overlay. */
+const lastOverlayLine = () =>
+  evaluate(`(() => {
+    const lines = [...document.querySelectorAll('svg.pointer-events-none line')]
+    const l = lines[lines.length - 1]
+    return l ? { x1: +l.getAttribute('x1'), x2: +l.getAttribute('x2'),
+                 y1: +l.getAttribute('y1'), y2: +l.getAttribute('y2') } : null
+  })()`)
+
+/** Newest persisted drawing for this session (storage is debounced 400ms). */
+const lastPersistedDrawing = () =>
+  evaluate(`(() => {
+    const id = location.pathname.split('/').pop()
+    const raw = localStorage.getItem('xauusd-chart-objects-v1:' + id)
+    if (!raw) return null
+    const o = JSON.parse(raw)
+    const d = o.drawings[o.drawings.length - 1]
+    return d ? { tool: d.tool, times: d.points.map(p => p.time) } : null
+  })()`)
+
+/** Activate a drawing tool only if it isn't pressed yet (clicking twice toggles it off). */
+const activateTool = async (title) => {
+  const pressed = await evaluate(`[...document.querySelectorAll('button')].find(b => b.title === ${JSON.stringify(title)})?.getAttribute('aria-pressed') === 'true'`)
+  if (!pressed) await clickTitle(title)
+}
 
 try {
   await send('Runtime.enable')
@@ -888,6 +959,112 @@ try {
   await sleep(400)
   check('footer Auto → normal scale', await evaluate(`window.__xauChart?.priceScale('right').options().mode === 0`))
   await shot('chart-15-footer')
+
+  // 16. shift-zone: drawings can be placed beyond the last bar, survive the
+  // replay growing past their timestamp, and never bleed over the price scale
+  // (overlay is clipped to timeScale().width(), future points resolve through
+  // interpolated logical indexes instead of null / x=0)
+  const playing16 = await evaluate(`[...document.querySelectorAll('button')].find(b => b.title === 'Play / pause (space)')?.className.includes('amber') ?? false`)
+  if (playing16) { await clickTitle('Play / pause (space)'); await sleep(300) }
+  // sections 13–15 already seeked to cursor 100000 (forward-only slider) — just
+  // make sure enough history is loaded before end-anchoring the view
+  await waitFor(`window.__xauSeries.data().length > 100`, 'history loaded for shift zone')
+  await sleep(500)
+  const playing16b = await evaluate(`[...document.querySelectorAll('button')].find(b => b.title === 'Play / pause (space)')?.className.includes('amber') ?? false`)
+  if (playing16b) { await clickTitle('Play / pause (space)'); await sleep(300) }
+
+  // end-anchor: last bar + 8 bars of empty shift zone on the right
+  await evaluate(`(() => {
+    const n = window.__xauSeries.data().length
+    window.__xauChart.timeScale().setVisibleLogicalRange({ from: n - 150, to: n - 1 + 8 })
+    return true
+  })()`)
+  await sleep(400)
+
+  let g16 = await chartGeo()
+  const gap16 = g16.pw - g16.lastX
+  check(`shift zone geometry (pw ${g16.pw}, gap ${Math.round(gap16)}px, ${g16.bars} bars)`,
+    g16.pw > 100 && g16.pw < 1200 && gap16 > 20 && g16.bars > 100)
+  check('overlay svg clipped to the plot (not the price scale)',
+    Math.abs(g16.svgW - g16.pw) <= 1, `svg=${g16.svgW} pw=${g16.pw}`)
+
+  // trend drawn inside the gap must land where it was clicked
+  await activateTool('Trend line')
+  const t1x = g16.rootL + g16.lastX + gap16 * 0.35
+  const t2x = g16.rootL + g16.lastX + gap16 * 0.70
+  const t1y = g16.svgTop + g16.svgH * 0.40
+  const t2y = g16.svgTop + g16.svgH * 0.55
+  await dragAbs(t1x, t1y, t2x, t2y)
+  await sleep(600) // storage save is debounced 400ms
+  const line16 = await lastOverlayLine()
+  const pers16 = await lastPersistedDrawing()
+  check('trend rendered in the shift zone', line16 !== null)
+  if (line16) {
+    check('trend x1 matches the click (±3px)',
+      Math.abs(line16.x1 - (t1x - g16.rootL)) <= 3,
+      `x1=${line16.x1.toFixed(1)} click=${(t1x - g16.rootL).toFixed(1)}`)
+    check('trend x2 matches the click (±3px)',
+      Math.abs(line16.x2 - (t2x - g16.rootL)) <= 3,
+      `x2=${line16.x2.toFixed(1)} click=${(t2x - g16.rootL).toFixed(1)}`)
+    check('trend stays inside the plot', line16.x2 <= g16.pw + 1,
+      `x2=${line16.x2.toFixed(1)} pw=${g16.pw}`)
+  }
+  check('persisted point times sit past the last bar',
+    !!pers16 && pers16.tool === 'trend' && pers16.times.every((t) => t > g16.lastTime),
+    JSON.stringify(pers16))
+  const drawnTime16 = pers16?.times?.[0] ?? 0
+  await shot('chart-16-shift-zone')
+
+  // replay grows past the drawing's timestamp — it must not vanish or collapse
+  await seekTo(g16.cursor + 900)
+  await waitFor(`window.__xauSeries.data().slice(-1)[0].time >= ${drawnTime16}`, 'replay passed drawing time')
+  const playing16c = await evaluate(`[...document.querySelectorAll('button')].find(b => b.title === 'Play / pause (space)')?.className.includes('amber') ?? false`)
+  if (playing16c) { await clickTitle('Play / pause (space)'); await sleep(300) }
+  await sleep(500)
+  g16 = await chartGeo()
+  const line16b = await lastOverlayLine()
+  check('replay grew past the drawing', g16.lastTime >= drawnTime16,
+    `last=${g16.lastTime} drawn=${drawnTime16}`)
+  check('trend still rendered after the replay passed it', line16b !== null)
+  if (line16b) {
+    check('trend intact inside the plot (not clipped or collapsed)',
+      line16b.x1 >= -1 && line16b.x2 <= g16.pw + 1 && line16b.x2 > line16b.x1 &&
+      line16b.x1 > g16.pw * 0.3,
+      `x1=${line16b.x1.toFixed(1)} x2=${line16b.x2.toFixed(1)} pw=${g16.pw}`)
+  }
+  await shot('chart-17-shift-zone-after-replay')
+
+  // one-point tools: hline stops at the plot edge, vline lands in the gap
+  await activateTool('Horizontal line')
+  await dragAbs(g16.rootL + g16.lastX - 200, g16.svgTop + g16.svgH * 0.72,
+                g16.rootL + g16.lastX - 200, g16.svgTop + g16.svgH * 0.72)
+  await sleep(500)
+  const h16 = await evaluate(`(() => {
+    const hs = [...document.querySelectorAll('svg.pointer-events-none line')]
+      .filter(l => l.getAttribute('y1') === l.getAttribute('y2'))
+    const l = hs[hs.length - 1]
+    return l ? { x1: +l.getAttribute('x1'), x2: +l.getAttribute('x2') } : null
+  })()`)
+  check('hline rendered', h16 !== null)
+  if (h16) check('hline ends at the plot edge, not over the price scale',
+    h16.x1 === 0 && Math.abs(h16.x2 - g16.pw) <= 1,
+    `x2=${h16.x2} pw=${g16.pw}`)
+
+  await clickTitle('Vertical line')
+  const vx16 = g16.rootL + g16.lastX + gap16 * 0.5
+  await dragAbs(vx16, g16.svgTop + 60, vx16, g16.svgTop + 60)
+  await sleep(500)
+  const v16 = await evaluate(`(() => {
+    const vs = [...document.querySelectorAll('svg.pointer-events-none line')]
+      .filter(l => l.getAttribute('x1') === l.getAttribute('x2'))
+    const l = vs[vs.length - 1]
+    return l ? { x: +l.getAttribute('x1') } : null
+  })()`)
+  check('vline rendered in the shift zone', v16 !== null)
+  if (v16) check('vline stays inside the plot',
+    v16.x <= g16.pw + 1 && v16.x >= g16.lastX,
+    `x=${v16.x} lastX=${g16.lastX.toFixed(1)} pw=${g16.pw}`)
+  await shot('chart-18-shift-zone-onepoint')
 
   check('no runtime errors', errors.length === 0)
 } catch (e) {

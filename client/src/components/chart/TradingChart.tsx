@@ -40,6 +40,7 @@ import {
   type CandlestickData,
   type HistogramData,
   type LineData,
+  type Logical,
   type SeriesMarker,
   type SeriesType,
   type Time,
@@ -374,6 +375,47 @@ function barIndex(bars: Candle[], time: number): number {
     else hi = mid - 1
   }
   return Math.max(0, Math.min(bars.length - 1, lo < bars.length ? lo : hi))
+}
+
+/**
+ * Seconds between bars (median of the recent gaps) — lets us extrapolate a
+ * time past the last bar so a drawing can sit in the shift zone: the click
+ * and the renderer share this scale, so a point round-trips to the pixel.
+ */
+function secPerBar(bars: Candle[]): number {
+  if (bars.length < 2) return 60
+  const gaps: number[] = []
+  for (let i = Math.max(1, bars.length - 20); i < bars.length; i++) {
+    const g = bars[i].time - bars[i - 1].time
+    if (g > 0) gaps.push(g)
+  }
+  if (!gaps.length) return 60
+  gaps.sort((a, b) => a - b)
+  return gaps[gaps.length >> 1]
+}
+
+/**
+ * Logical index for any timestamp. `timeToCoordinate` only resolves exact bar
+ * times and only up to the last bar, so a drawing placed in the shift zone —
+ * and one the replay has since grown past — resolves by interpolating between
+ * the bracketing bars (or extrapolating past the ends at the recent spacing).
+ */
+function timeToLogical(bars: Candle[], t: number): number | null {
+  if (bars.length === 0) return null
+  const lastI = bars.length - 1
+  if (t > bars[lastI].time) return lastI + (t - bars[lastI].time) / secPerBar(bars)
+  let lo = 0
+  let hi = bars.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (bars[mid].time < t) lo = mid + 1
+    else hi = mid
+  }
+  if (lo < bars.length && bars[lo].time === t) return lo
+  if (lo === 0) return -(bars[0].time - t) / secPerBar(bars)
+  const a = lo - 1
+  const span = bars[lo].time - bars[a].time
+  return span > 0 ? a + (t - bars[a].time) / span : a
 }
 
 /** One Heikin Ashi bar from a raw bar and the previous HA bar. */
@@ -717,6 +759,12 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       const chart = chartRef.current
       if (chart && root) {
         try {
+          // The price scale is a sibling cell in lightweight-charts' table
+          // layout, so the pane row spans the full container width; the time
+          // scale's width is the true plot width — drawings and the overlay
+          // must stop at the price scale, not draw over it.
+          const w = chart.timeScale().width()
+          if (w > 0) pw = w
           const el = chart.panes()[0]?.getHTMLElement()
           if (el) {
             const pr = el.getBoundingClientRect()
@@ -724,7 +772,6 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
             if (pr.height > 0) {
               paneTop = pr.top - rr.top
               paneH = pr.height
-              pw = pr.width || pw
             }
           }
         } catch {
@@ -738,7 +785,24 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       const chart = chartRef.current
       const ps = priceSeriesRef.current
       if (!chart || !ps) return null
-      const x = chart.timeScale().timeToCoordinate(toTs(p.time))
+      const ts = chart.timeScale()
+      let x: number | null = ts.timeToCoordinate(toTs(p.time))
+      if (x == null) {
+        // Off-grid or future timestamps (a shift-zone point, or one the replay
+        // has grown past) have no bar of their own: resolve the logical index
+        // by interpolation and map it through integer anchors — the API's
+        // logicalToCoordinate rejects fractional indexes (returns 0).
+        const logical = timeToLogical(barsRef.current, p.time)
+        if (logical == null) return null
+        const lo = Math.floor(logical)
+        const x0 = ts.logicalToCoordinate(lo as Logical)
+        if (x0 == null) return null
+        if (logical === lo) x = x0
+        else {
+          const x1 = ts.logicalToCoordinate((lo + 1) as Logical)
+          x = x1 == null ? x0 : x0 + (logical - lo) * (x1 - x0)
+        }
+      }
       const y = ps.priceToCoordinate(p.price)
       if (x == null || y == null) return null
       return { x, y }
@@ -749,15 +813,26 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       const ps = priceSeriesRef.current
       if (!chart || !ps) return null
       const ts = chart.timeScale()
+      // positions over the price scale sit past the plot — clamp to the plot
+      // edge so a point is never placed where the overlay clips it away
+      const g = getGeom()
+      x = Math.max(0, Math.min(g.pw, x))
       let time = ts.coordinateToTime(x) as number | null
       if (time == null) {
         // early in a session there may be only a few bars — the coordinate can
-        // fall outside their range; snap to the nearest bar via logical index
+        // fall outside their range; snap to the nearest bar via logical index.
+        // Right of the last bar (the shift zone) there is no bar to snap to:
+        // keep the click's own time so drawings extend into the future.
         const logical = ts.coordinateToLogical(x)
         const bars = barsRef.current
         if (logical == null || bars.length === 0) return null
-        const idx = Math.max(0, Math.min(bars.length - 1, Math.round(logical)))
-        time = bars[idx].time
+        const last = bars.length - 1
+        if (logical > last) {
+          time = bars[last].time + Math.round((logical - last) * secPerBar(bars))
+        } else {
+          const idx = Math.max(0, Math.min(last, Math.round(logical)))
+          time = bars[idx].time
+        }
       }
       const price = ps.coordinateToPrice(y)
       if (price == null) return null
@@ -781,6 +856,8 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         const bars = barsRef.current
         const ps = priceSeriesRef.current
         if (!bars.length || !ps) return p
+        // the shift zone has no OHLC to snap against — keep the placed time
+        if (p.time > bars[bars.length - 1].time) return p
         const s = toScreen(p)
         if (!s) return p
         const b = bars[barIndex(bars, p.time)]
@@ -2576,10 +2653,11 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           </div>
         </div>
 
-        {/* drawing layer */}
+        {/* drawing layer — clipped to the plot so shift-zone shapes stop at
+            the price scale instead of drawing over it */}
         <svg
-          className="pointer-events-none absolute left-0 right-0 z-10"
-          style={{ top: geom.paneTop, height: geom.paneH, width: '100%' }}
+          className="pointer-events-none absolute left-0 z-10"
+          style={{ top: geom.paneTop, height: geom.paneH, width: geom.pw }}
         >
           {sessionBands.map((b, i) => (
             <g key={`sb${i}`}>
