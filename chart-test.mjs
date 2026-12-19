@@ -3,7 +3,9 @@
 //   alert) + undo/redo, indicator toggles (SMA / RSI / ATR / VWAP / SuperTrend /
 //   Stoch), chart type switch incl. Heikin Ashi, price-scale mode, screenshot
 //   button, per-session persistence, overlay sync when the price scale is
-//   zoomed/dragged, magnet / session bands / volume profile / object tree / hotkeys
+//   zoomed/dragged, magnet / session bands / volume profile / object tree / hotkeys,
+//   chart settings dialog (colors / toggles / monochrome), extra chart styles
+//   (hollow / step / markers / columns) and the footer ranges / clock / scale
 import fs from 'node:fs'
 
 const DEBUG_PORT = 9222
@@ -704,6 +706,188 @@ try {
   check('settings dialog closed on Escape',
     await evaluate(`document.querySelector('[role=dialog]') === null`))
   await shot('chart-14-indicator-settings')
+
+  // 15. chart upgrade: settings dialog, last-price line, new styles, footer
+  check('chart settings gear in topbar', await evaluate(`[...document.querySelectorAll('button')].some(b => b.title === 'Chart settings')`))
+  await clickTitle('Chart settings')
+  await sleep(350)
+  const dispQ = `document.querySelector('[role=dialog][aria-label="Chart settings"]')`
+  check('chart settings dialog opens', await evaluate(`${dispQ} !== null`))
+  check('settings dialog: colors + toggles + selects', await evaluate(`(() => {
+    const d = ${dispQ}
+    if (!d) return false
+    return d.textContent.includes('Monochrome chart') &&
+      d.querySelectorAll('input[type=color]').length === 5 &&
+      !!d.querySelector('input[type=checkbox][aria-label="Last price line"]') &&
+      !!d.querySelector('input[type=checkbox][aria-label="Keep drawing tool active"]') &&
+      !!d.querySelector('select[aria-label="Snapping"]') &&
+      !!d.querySelector('select[aria-label="Price scale mode"]') &&
+      [...d.querySelectorAll('button')].some(b => b.textContent.includes('Restore defaults'))
+  })()`))
+  await shot('chart-15-settings')
+
+  const toggleCheck = (label) =>
+    evaluate(`(() => {
+      const d = ${dispQ}
+      const el = d ? [...d.querySelectorAll('input[type=checkbox]')].find(i => i.getAttribute('aria-label') === ${JSON.stringify(label)}) : null
+      if (!el) return false
+      el.click()
+      return true
+    })()`)
+  const readDisplay = () =>
+    evaluate(`(() => {
+      const k = Object.keys(localStorage).find(k => k.startsWith('xauusd-chart-objects-v1'))
+      if (!k) return null
+      const o = JSON.parse(localStorage.getItem(k))
+      return o.display ?? null
+    })()`)
+
+  check('last-price line enabled by default', await evaluate(`window.__xauSeries?.options().priceLineVisible === true`))
+
+  // grid toggle → live chart options + persistence
+  check('grid toggle clicked', (await toggleCheck('Grid lines')) === true)
+  await sleep(700)
+  check('grid lines hidden in chart options', await evaluate(`window.__xauChart?.options().grid.horzLines.visible === false`))
+  const dispGrid = await readDisplay()
+  check(`display settings persisted (grid: ${dispGrid?.grid})`, dispGrid?.grid === false)
+  await toggleCheck('Grid lines')
+  await sleep(500)
+  check('grid lines restored', await evaluate(`window.__xauChart?.options().grid.horzLines.visible === true`))
+
+  // color picker: recolor the up candles
+  const colorSet = await evaluate(`(() => {
+    const d = ${dispQ}
+    const el = d ? [...d.querySelectorAll('input[type=color]')].find(i => i.getAttribute('aria-label') === 'Up candles') : null
+    if (!el) return false
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+    setter.call(el, '#ff00ff')
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+    return true
+  })()`)
+  await sleep(700)
+  const upAfter = await evaluate(`window.__xauSeries?.options().upColor`)
+  check(`up-candle color applied (${upAfter})`, colorSet === true && upAfter === '#ff00ff')
+  const dispColor = await readDisplay()
+  check('color override persisted in display', dispColor?.upColor === '#ff00ff')
+
+  // last-price line toggle
+  await toggleCheck('Last price line')
+  await sleep(500)
+  check('last-price line toggles off', await evaluate(`window.__xauSeries?.options().priceLineVisible === false`))
+  await toggleCheck('Last price line')
+  await sleep(500)
+  check('last-price line toggles back on', await evaluate(`window.__xauSeries?.options().priceLineVisible === true`))
+
+  // monochrome preset
+  const bgBefore = await evaluate(`window.__xauChart?.options().layout.background.color`)
+  await toggleCheck('Monochrome chart')
+  await sleep(700)
+  const bgMono = await evaluate(`window.__xauChart?.options().layout.background.color`)
+  check(`monochrome recolors the chart (${bgBefore} → ${bgMono})`,
+    !!bgBefore && bgMono === '#101010' && bgMono !== bgBefore)
+  const dispMono = await readDisplay()
+  check(`monochrome persisted (volume: ${dispMono?.volume})`,
+    dispMono?.mono === true && dispMono?.volume === false)
+
+  await clickText('button', 'Done')
+  await sleep(350)
+  check('settings dialog closed via Done', await evaluate(`${dispQ} === null`))
+
+  // keep-tool default on: the tool stays active after placing a shape
+  await clickTitle('Horizontal line')
+  await sleep(250)
+  await clickChartAt(0.45, 0.4)
+  await sleep(350)
+  check('keep-tool on: tool stays active after placing a shape',
+    await evaluate(`[...document.querySelectorAll('button')].find(b => b.title === 'Horizontal line')?.getAttribute('aria-pressed') === 'true'`))
+
+  // switch keep-tool off through the dialog
+  await clickTitle('Chart settings')
+  await sleep(350)
+  check('keep-tool checkbox toggled off', (await toggleCheck('Keep drawing tool active')) === true)
+  await sleep(300)
+  await clickText('button', 'Done')
+  await sleep(350)
+  await clickTitle('Horizontal line')
+  await sleep(250)
+  await clickChartAt(0.55, 0.45)
+  await sleep(350)
+  check('keep-tool off: tool resets after placing a shape',
+    await evaluate(`[...document.querySelectorAll('button')].find(b => b.title === 'Horizontal line')?.getAttribute('aria-pressed') !== 'true'`))
+
+  // Restore defaults brings everything back to the theme
+  await clickTitle('Chart settings')
+  await sleep(350)
+  check('Restore defaults clicked', await evaluate(`(() => {
+    const b = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Restore defaults')
+    if (!b) return false
+    b.click()
+    return true
+  })()`))
+  await sleep(800)
+  const dispRestored = await readDisplay()
+  check(`Restore defaults resets display (mono ${dispRestored?.mono}, grid ${dispRestored?.grid}, keep ${dispRestored?.keepTool})`,
+    !!dispRestored && dispRestored.mono === false && dispRestored.grid === true &&
+    dispRestored.priceLine === true && dispRestored.keepTool === true && dispRestored.upColor === undefined)
+  const bgRestored = await evaluate(`window.__xauChart?.options().layout.background.color`)
+  check('theme background restored', bgRestored === bgBefore)
+  await clickText('button', 'Done')
+  await sleep(350)
+
+  // extra chart styles: hollow / step / markers / columns
+  const styleChecks = [
+    ['Hollow candles', `window.__xauSeries?.options().borderVisible === true`],
+    ['Step line', `window.__xauSeries?.options().lineType === 1`],
+    ['Line with markers', `(window.__xauSeriesMarkers?.markers?.() ?? []).length > 0`],
+    ['Columns', `window.__xauSeries?.options().base === 0 && window.__xauSeries?.options().priceFormat?.type === 'price'`],
+  ]
+  for (const [label, expr] of styleChecks) {
+    await clickTitle('Chart type')
+    await sleep(250)
+    const picked = await clickText('button', label)
+    await sleep(650)
+    const ok = await evaluate(expr)
+    check(`chart style "${label}" active (${picked})`, picked === true && ok === true)
+  }
+  await shot('chart-15-columns-style')
+  await clickTitle('Chart type')
+  await sleep(250)
+  await clickText('button', 'Candles')
+  await sleep(500)
+  check('back to Candles', await evaluate(`window.__xauSeries?.options().borderVisible === false`))
+
+  // footer: UTC clock, quick ranges, scale buttons
+  check('footer UTC clock ticks',
+    await evaluate(`/^\\d{2}:\\d{2}:\\d{2} UTC$/.test(document.querySelector('.chart-status [title="UTC clock"]')?.textContent?.trim() ?? '')`))
+  // dataset ≈ 28h of 1m bars, so 5D shows everything — assert it widens vs 1D
+  // and never overshoots the All fit instead of expecting 5D < All
+  await clickTitle('Range All')
+  await sleep(500)
+  const rangeAll2 = await readRange()
+  await clickTitle('Range 1D')
+  await sleep(500)
+  const range1dFooter = await readRange()
+  await clickTitle('Range 5D')
+  await sleep(500)
+  const range5d = await readRange()
+  check(`footer Range 5D widens vs 1D (1D ${range1dFooter?.span} → 5D ${range5d?.span}, All ${rangeAll2?.span})`,
+    !!rangeAll2 && !!range1dFooter && !!range5d &&
+    range5d.span > range1dFooter.span &&
+    range5d.span <= rangeAll2.span + 16)
+  await clickTitle('Range All')
+  await sleep(400)
+
+  await clickTitle('Scale percent')
+  await sleep(400)
+  check('footer % → percentage scale', await evaluate(`window.__xauChart?.priceScale('right').options().mode === 2`))
+  await clickTitle('Scale log')
+  await sleep(400)
+  check('footer Log → logarithmic scale', await evaluate(`window.__xauChart?.priceScale('right').options().mode === 1`))
+  await clickTitle('Scale auto')
+  await sleep(400)
+  check('footer Auto → normal scale', await evaluate(`window.__xauChart?.priceScale('right').options().mode === 0`))
+  await shot('chart-15-footer')
 
   check('no runtime errors', errors.length === 0)
 } catch (e) {

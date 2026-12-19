@@ -97,14 +97,39 @@ export interface Drawing {
   width?: number
 }
 
-export type ChartType = 'candles' | 'bars' | 'line' | 'area' | 'baseline' | 'heikinashi'
-export const CHART_TYPES: ChartType[] = ['candles', 'bars', 'line', 'area', 'baseline', 'heikinashi']
+export type ChartType =
+  | 'candles'
+  | 'hollow'
+  | 'bars'
+  | 'line'
+  | 'step'
+  | 'points'
+  | 'area'
+  | 'columns'
+  | 'baseline'
+  | 'heikinashi'
+export const CHART_TYPES: ChartType[] = [
+  'candles',
+  'hollow',
+  'bars',
+  'line',
+  'step',
+  'points',
+  'area',
+  'columns',
+  'baseline',
+  'heikinashi',
+]
 
 export const CHART_TYPE_LABELS: Record<ChartType, string> = {
   candles: 'Candles',
+  hollow: 'Hollow candles',
   bars: 'Bars',
   line: 'Line',
+  step: 'Step line',
+  points: 'Line with markers',
   area: 'Area',
+  columns: 'Columns',
   baseline: 'Baseline',
   heikinashi: 'Heikin Ashi',
 }
@@ -115,6 +140,82 @@ export const SCALE_LABELS: Record<ScaleMode, string> = {
   normal: 'Normal',
   log: 'Logarithmic',
   percent: 'Percentage',
+}
+
+/**
+ * Chart appearance settings (CandleLab-style settings dialog).
+ * Color fields are optional — `undefined` follows the active theme; the
+ * monochrome preset writes its palette into the same fields so a manual
+ * color edit while mono is on still takes effect immediately.
+ */
+export interface DisplaySettings {
+  /** Monochrome preset applied (colors + volume captured in `priorPalette`). */
+  mono: boolean
+  upColor?: string
+  downColor?: string
+  bgColor?: string
+  gridColor?: string
+  /** Color assigned to newly drawn objects. */
+  drawingColor?: string
+  /** Snapshot taken when the monochrome preset was switched on. */
+  priorPalette?: Partial<DisplaySettings>
+  wicks: boolean
+  volume: boolean
+  grid: boolean
+  crosshair: boolean
+  /** Dashed last-price line + axis tag on the price series. */
+  priceLine: boolean
+  /** Empty space kept after the last bar. */
+  space: boolean
+  /** Keep the active drawing tool selected after placing a shape. */
+  keepTool: boolean
+}
+
+export const DEFAULT_DISPLAY: DisplaySettings = {
+  mono: false,
+  wicks: true,
+  volume: true,
+  grid: true,
+  crosshair: true,
+  priceLine: true,
+  space: true,
+  keepTool: true,
+}
+
+const DISPLAY_COLOR_KEYS = ['upColor', 'downColor', 'bgColor', 'gridColor', 'drawingColor'] as const
+const DISPLAY_BOOL_KEYS = [
+  'wicks',
+  'volume',
+  'grid',
+  'crosshair',
+  'priceLine',
+  'space',
+  'keepTool',
+] as const
+
+/** Coerce persisted display settings; anything missing falls back to defaults. */
+export function normalizeDisplay(raw: unknown): DisplaySettings {
+  const d = (raw && typeof raw === 'object' ? raw : {}) as Partial<DisplaySettings>
+  const out: DisplaySettings = { ...DEFAULT_DISPLAY }
+  for (const k of DISPLAY_COLOR_KEYS) {
+    const v = d[k]
+    if (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v)) out[k] = v
+  }
+  if (typeof d.mono === 'boolean') out.mono = d.mono
+  for (const k of DISPLAY_BOOL_KEYS) {
+    const v = d[k]
+    if (typeof v === 'boolean') out[k] = v
+  }
+  if (d.priorPalette && typeof d.priorPalette === 'object') {
+    const p: Partial<DisplaySettings> = {}
+    for (const k of DISPLAY_COLOR_KEYS) {
+      const v = d.priorPalette[k]
+      if (typeof v === 'string') p[k] = v
+    }
+    if (typeof d.priorPalette.volume === 'boolean') p.volume = d.priorPalette.volume
+    out.priorPalette = p
+  }
+  return out
 }
 
 /** Persisted per-session chart objects (drawings, indicators, type, scale). */
@@ -134,6 +235,8 @@ export interface ChartObjects {
   sessions?: boolean
   /** Visible-range volume profile overlay. */
   vprofile?: boolean
+  /** Chart appearance (colors, toggles, monochrome preset). */
+  display?: DisplaySettings
 }
 
 const STORE_PREFIX = 'xauusd-chart-objects-v1'
@@ -165,6 +268,7 @@ export function loadChartObjects(sessionId?: string): ChartObjects | null {
       magnet: o.magnet === true,
       sessions: o.sessions === true,
       vprofile: o.vprofile === true,
+      display: normalizeDisplay(o.display),
     }
   } catch {
     return null

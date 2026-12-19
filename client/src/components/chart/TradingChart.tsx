@@ -20,6 +20,7 @@
 import * as React from 'react'
 import {
   createChart,
+  createSeriesMarkers,
   AreaSeries,
   BarSeries,
   BaselineSeries,
@@ -29,23 +30,28 @@ import {
   ColorType,
   CrosshairMode,
   LineStyle,
+  LineType,
   PriceScaleMode,
   type IChartApi,
   type IPaneApi,
   type IPriceLine,
   type ISeriesApi,
+  type ISeriesMarkersPluginApi,
   type CandlestickData,
   type HistogramData,
   type LineData,
+  type SeriesMarker,
   type SeriesType,
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts'
 import { ChartToolbar, type TemplateInfo } from './ChartToolbar'
 import {
+  DEFAULT_DISPLAY,
   DRAWING_COLORS,
   FIB_LEVELS,
   ONE_POINT_TOOLS,
+  SCALE_LABELS,
   TOOL_LABELS,
   hitTestDrawing,
   lineEnds,
@@ -56,6 +62,7 @@ import {
   saveChartObjects,
   type ChartObjects,
   type ChartType,
+  type DisplaySettings,
   type Drawing,
   type DrawingTool,
   type Pt,
@@ -157,12 +164,43 @@ const histData = (b: Candle, color: string): HistogramData<Time> => ({
 const histDataList = (bars: Candle[], theme: 'dark' | 'light') =>
   bars.map((b) => histData(b, volColor(b, theme)))
 
-const priceData = (bars: Candle[], type: ChartType): unknown[] =>
-  type === 'candles' || type === 'bars'
-    ? bars.map(candleData)
-    : type === 'heikinashi'
-      ? haBars(bars).map(candleData)
-      : bars.map(lineData)
+/** Colors per-bar styles need (hollow bodies, column bars). */
+interface PriceColors {
+  up: string
+  down: string
+  bg: string
+}
+
+/** One hollow candle: rising bars outline the chart background, falling solid. */
+const hollowBar = (b: Candle, c: PriceColors): CandlestickData<Time> => {
+  const up = b.close >= b.open
+  return {
+    ...candleData(b),
+    color: up ? c.bg : c.down,
+    borderColor: up ? c.up : c.down,
+    wickColor: up ? c.up : c.down,
+  }
+}
+
+const priceData = (bars: Candle[], type: ChartType, c: PriceColors): unknown[] => {
+  switch (type) {
+    case 'candles':
+    case 'bars':
+      return bars.map(candleData)
+    case 'heikinashi':
+      return haBars(bars).map(candleData)
+    case 'hollow':
+      return bars.map((b) => hollowBar(b, c))
+    case 'columns':
+      return bars.map((b) => ({
+        time: toTs(b.time),
+        value: b.close,
+        color: b.close >= b.open ? c.up : c.down,
+      }))
+    default:
+      return bars.map(lineData)
+  }
+}
 
 const THEME = {
   dark: {
@@ -200,6 +238,72 @@ type ThemeColors = (typeof THEME)[keyof typeof THEME]
 function volColor(v: Candle, theme: 'dark' | 'light'): string {
   const t = THEME[theme]
   return v.close >= v.open ? t.volUp : t.volDown
+}
+
+/** CandleLab-style monochrome preset (black chart, white / gray candles). */
+const MONO_PALETTE = {
+  upColor: '#f6f6f6',
+  downColor: '#68686b',
+  bgColor: '#101010',
+  gridColor: '#1e1e1e',
+} as const
+
+/** Resolve display overrides against the active theme (mono lives in the fields). */
+function resolveColors(
+  d: DisplaySettings,
+  theme: 'dark' | 'light',
+): PriceColors & { grid: string } {
+  const t = THEME[theme]
+  return {
+    up: d.upColor ?? t.up,
+    down: d.downColor ?? t.down,
+    bg: d.bgColor ?? t.bg,
+    grid: d.gridColor ?? t.grid,
+  }
+}
+
+/** Bottom-footer quick ranges (label, tooltip title, span in days). */
+const FOOTER_RANGES = [
+  { label: '1D', title: 'Range 1D', days: 1 },
+  { label: '5D', title: 'Range 5D', days: 5 },
+  { label: '1M', title: 'Range 1M', days: 30 },
+  { label: '3M', title: 'Range 3M', days: 90 },
+  { label: 'All', title: 'Range All', days: null },
+] as const
+
+/** Settings-dialog color-picker rows (settings key + label). */
+const DISPLAY_COLOR_FIELDS = [
+  ['upColor', 'Up candles'],
+  ['downColor', 'Down candles'],
+  ['bgColor', 'Chart background'],
+  ['gridColor', 'Grid color'],
+  ['drawingColor', 'New drawings'],
+] as const
+
+/** Settings-dialog checkbox rows (settings key + label). */
+const DISPLAY_TOGGLE_FIELDS = [
+  ['wicks', 'Candle wicks'],
+  ['volume', 'Volume'],
+  ['grid', 'Grid lines'],
+  ['crosshair', 'Crosshair'],
+  ['priceLine', 'Last price line'],
+  ['space', 'Space after last bar'],
+  ['keepTool', 'Keep drawing tool active'],
+] as const
+
+/** Live UTC clock for the footer (isolated state → no chart re-renders). */
+function UtcClock() {
+  const [now, setNow] = React.useState(() => new Date())
+  React.useEffect(() => {
+    const id = window.setInterval(() => setNow(new Date()), 1000)
+    return () => window.clearInterval(id)
+  }, [])
+  const p = (n: number) => String(n).padStart(2, '0')
+  return (
+    <span title="UTC clock" className="tabular-nums">
+      {p(now.getUTCHours())}:{p(now.getUTCMinutes())}:{p(now.getUTCSeconds())} UTC
+    </span>
+  )
 }
 
 function compactVolume(v: number): string {
@@ -367,17 +471,35 @@ function persistTemplates(list: StoredTemplate[]): void {
 function makePriceSeries(
   chart: IChartApi,
   type: ChartType,
-  t: ThemeColors,
+  c: PriceColors,
   digits: number,
   bars: Candle[],
+  getBars?: () => Candle[],
 ): PriceSeriesApi {
   const priceFormat = { type: 'price' as const, precision: digits, minMove: 10 ** -digits }
   let s: ISeriesApi<SeriesType>
   switch (type) {
     case 'bars':
-      s = chart.addSeries(BarSeries, { upColor: t.up, downColor: t.down, priceFormat })
+      s = chart.addSeries(BarSeries, { upColor: c.up, downColor: c.down, priceFormat })
       break
     case 'line':
+      s = chart.addSeries(LineSeries, {
+        color: '#2962ff',
+        lineWidth: 2,
+        priceFormat,
+        priceLineVisible: false,
+      })
+      break
+    case 'step':
+      s = chart.addSeries(LineSeries, {
+        color: '#2962ff',
+        lineWidth: 2,
+        lineType: LineType.WithSteps,
+        priceFormat,
+        priceLineVisible: false,
+      })
+      break
+    case 'points':
       s = chart.addSeries(LineSeries, {
         color: '#2962ff',
         lineWidth: 2,
@@ -395,6 +517,26 @@ function makePriceSeries(
         priceLineVisible: false,
       })
       break
+    case 'columns':
+      // close-price histogram: bars rise from the bottom of the pane, so the
+      // scale is pinned to the close range and a base of 0 clips below it
+      s = chart.addSeries(HistogramSeries, {
+        color: c.up,
+        priceFormat,
+        base: 0,
+        autoscaleInfoProvider: () => {
+          const bs = getBars ? getBars() : bars
+          if (!bs.length) return null
+          let lo = Infinity
+          let hi = -Infinity
+          for (const b of bs) {
+            if (b.close < lo) lo = b.close
+            if (b.close > hi) hi = b.close
+          }
+          return { priceRange: { minValue: lo, maxValue: hi } }
+        },
+      })
+      break
     case 'baseline':
       s = chart.addSeries(BaselineSeries, {
         baseValue: { type: 'price', price: bars.length ? bars[0].close : 0 },
@@ -408,12 +550,23 @@ function makePriceSeries(
         priceFormat,
       })
       break
+    case 'hollow':
+      s = chart.addSeries(CandlestickSeries, {
+        upColor: c.bg,
+        downColor: c.down,
+        wickUpColor: c.up,
+        wickDownColor: c.down,
+        borderVisible: true,
+        borderColor: c.up,
+        priceFormat,
+      })
+      break
     default:
       s = chart.addSeries(CandlestickSeries, {
-        upColor: t.up,
-        downColor: t.down,
-        wickUpColor: t.up,
-        wickDownColor: t.down,
+        upColor: c.up,
+        downColor: c.down,
+        wickUpColor: c.up,
+        wickDownColor: c.down,
         borderVisible: false,
         priceFormat,
       })
@@ -437,6 +590,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     const containerRef = React.useRef<HTMLDivElement | null>(null)
     const chartRef = React.useRef<IChartApi | null>(null)
     const priceSeriesRef = React.useRef<PriceSeriesApi | null>(null)
+    const markersApiRef = React.useRef<ISeriesMarkersPluginApi<Time> | null>(null)
     const volRef = React.useRef<ISeriesApi<'Histogram'> | null>(null)
     const linesRef = React.useRef(new Map<string, { line: IPriceLine; price: number }>())
     const wantedLinesRef = React.useRef(new Map<string, ChartLine>())
@@ -460,7 +614,9 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     const [legend, setLegend] = React.useState<LegendState | null>(null)
     const [tick, setTick] = React.useState(0)
     const [tool, setTool] = React.useState<DrawingTool>('cursor')
-    const [color, setColor] = React.useState<string>(DRAWING_COLORS[0])
+    const [color, setColor] = React.useState<string>(
+      () => initial?.display?.drawingColor ?? DRAWING_COLORS[0],
+    )
     const [drawings, setDrawings] = React.useState<Drawing[]>(() => initial?.drawings ?? [])
     const [selectedId, setSelectedId] = React.useState<string | null>(null)
     const [chartType, setChartType] = React.useState<ChartType>(() => initial?.chartType ?? 'candles')
@@ -475,6 +631,10 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     )
     const [indSettings, setIndSettings] = React.useState<IndicatorId | null>(null)
     const [scaleMode, setScaleMode] = React.useState<ScaleMode>(() => initial?.scaleMode ?? 'normal')
+    const [disp, setDisp] = React.useState<DisplaySettings>(
+      () => initial?.display ?? { ...DEFAULT_DISPLAY },
+    )
+    const [dispOpen, setDispOpen] = React.useState(false)
     const [draft, setDraft] = React.useState<Gesture & { to: Pt } | null>(null)
     const [textEdit, setTextEdit] = React.useState<{ id: string; value: string } | null>(null)
     const [magnet, setMagnet] = React.useState(() => initial?.magnet === true)
@@ -497,6 +657,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     const colorRef = React.useRef(color)
     const textEditRef = React.useRef(textEdit)
     const magnetRef = React.useRef(magnet)
+    const dispRef = React.useRef(disp)
     const indParamsRef = React.useRef(indParams)
     const indColorsRef = React.useRef(indColors)
     React.useEffect(() => {
@@ -506,9 +667,10 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       colorRef.current = color
       textEditRef.current = textEdit
       magnetRef.current = magnet
+      dispRef.current = disp
       indParamsRef.current = indParams
       indColorsRef.current = indColors
-    }, [tool, drawings, selectedId, color, textEdit, magnet, indParams, indColors])
+    }, [tool, drawings, selectedId, color, textEdit, magnet, disp, indParams, indColors])
 
     const fmt = (v: number) => (Number.isFinite(v) ? v.toFixed(digits) : '—')
 
@@ -518,6 +680,33 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
     const indColor = (id: IndicatorId) => indColors[id] ?? INDICATOR_COLOR[id]
     /** Resolved parameters for compute paths (reads the mirror ref, safe in callbacks). */
     const indParamsFor = (id: IndicatorId) => resolveParams(id, indParamsRef.current[id])
+
+    /** Resolved display colors for the current settings + theme. */
+    const rd = React.useMemo(() => resolveColors(disp, theme), [disp, theme])
+    /** Resolved colors right now — safe inside the once-attached handlers. */
+    const colorsNow = React.useCallback(
+      () => resolveColors(dispRef.current, themeRef.current),
+      [],
+    )
+
+    /** Refresh the "line with markers" dots (capped so huge datasets stay fast). */
+    const syncMarkers = React.useCallback(() => {
+      const api = markersApiRef.current
+      if (!api) return
+      const bars = barsRef.current
+      const stride = Math.max(1, Math.ceil(bars.length / 4000))
+      const markers: SeriesMarker<Time>[] = []
+      for (let i = 0; i < bars.length; i += stride) {
+        markers.push({
+          time: toTs(bars[i].time),
+          position: 'inBar',
+          color: '#2962ff',
+          shape: 'circle',
+          size: 4,
+        })
+      }
+      api.setMarkers(markers)
+    }, [])
 
     /* ---------------------------------------------------------------- geometry */
     const getGeom = React.useCallback((): Geom => {
@@ -860,7 +1049,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       const type = chartTypeRef.current
       seriesTypeRef.current = type
       haRef.current = type === 'heikinashi' ? haBars(barsRef.current) : []
-      const price = makePriceSeries(chart, type, t, digits, barsRef.current)
+      const price = makePriceSeries(chart, type, colorsNow(), digits, barsRef.current, () => barsRef.current)
 
       const vol = chart.addSeries(HistogramSeries, {
         priceFormat: { type: 'volume' },
@@ -921,14 +1110,26 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       chartRef.current = chart
       priceSeriesRef.current = price
       volRef.current = vol
-      // test hook: let the E2E suite read zoom / pan state directly
-      ;(window as unknown as { __xauChart?: unknown }).__xauChart = chart
+      // test hooks: let the E2E suite read zoom / pan / series state directly
+      const hooks = window as unknown as {
+        __xauChart?: unknown
+        __xauSeries?: unknown
+        __xauSeriesMarkers?: unknown
+      }
+      hooks.__xauChart = chart
+      hooks.__xauSeries = price
+      hooks.__xauSeriesMarkers = null
 
       // restore data if the engine already pushed bars before (re)mount
       if (barsRef.current.length) {
-        price.setData(priceData(barsRef.current, type) as never)
+        price.setData(priceData(barsRef.current, type, colorsNow()) as never)
         vol.setData(histDataList(barsRef.current, themeRef.current))
       }
+      if (type === 'points') {
+        markersApiRef.current = createSeriesMarkers(price as ISeriesApi<'Line'>, [])
+        syncMarkers()
+      }
+      hooks.__xauSeriesMarkers = markersApiRef.current
 
       const root = rootRef.current
       root?.addEventListener('pointerdown', onRootDown, true)
@@ -964,9 +1165,17 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         chart.remove()
         chartRef.current = null
         priceSeriesRef.current = null
+        try {
+          markersApiRef.current?.detach()
+        } catch {
+          /* plugin already gone with the series */
+        }
+        markersApiRef.current = null
         volRef.current = null
-        const w = window as unknown as { __xauChart?: unknown }
+        const w = window as unknown as { __xauChart?: unknown; __xauSeries?: unknown; __xauSeriesMarkers?: unknown }
         if (w.__xauChart === chart) w.__xauChart = undefined
+        if (w.__xauSeries === price) w.__xauSeries = undefined
+        if (w.__xauSeriesMarkers) w.__xauSeriesMarkers = undefined
         linesRef.current.clear()
         activeIndRef.current.clear()
         indStateRef.current.clear()
@@ -1008,6 +1217,57 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       bumpTick()
     }, [theme, bumpTick])
 
+    /* ------------------------------------------------------ display settings */
+    React.useEffect(() => {
+      const chart = chartRef.current
+      if (!chart) return
+      const t = THEME[theme]
+      chart.applyOptions({
+        layout: {
+          background: { type: ColorType.Solid, color: rd.bg },
+          textColor: t.text,
+        },
+        grid: {
+          vertLines: { color: rd.grid, visible: disp.grid },
+          horzLines: { color: rd.grid, visible: disp.grid },
+        },
+        crosshair: {
+          vertLine: { visible: disp.crosshair, color: t.cross, labelBackgroundColor: t.cross },
+          horzLine: { visible: disp.crosshair, color: t.cross, labelBackgroundColor: t.cross },
+        },
+        rightPriceScale: { borderColor: t.border },
+        timeScale: { borderColor: t.border, rightOffset: disp.space ? 8 : 0 },
+      })
+      const ps = priceSeriesRef.current
+      if (ps) {
+        const st = seriesTypeRef.current
+        if (st === 'candles' || st === 'heikinashi' || st === 'hollow') {
+          ps.applyOptions({
+            upColor: st === 'hollow' ? rd.bg : rd.up,
+            downColor: rd.down,
+            wickUpColor: rd.up,
+            wickDownColor: rd.down,
+            wickVisible: disp.wicks,
+            borderVisible: st === 'hollow',
+            borderColor: rd.up,
+          } as never)
+        } else if (st === 'bars') {
+          ps.applyOptions({ upColor: rd.up, downColor: rd.down } as never)
+        }
+        // dashed last-price line + colored axis tag (CandleLab / TradingView)
+        ps.applyOptions({
+          priceLineVisible: disp.priceLine,
+          priceLineStyle: LineStyle.Dashed,
+        } as never)
+        // hollow / columns bake the colors into the data — refresh on change
+        if ((st === 'hollow' || st === 'columns') && barsRef.current.length) {
+          ps.setData(priceData(barsRef.current, st, rd) as never)
+        }
+      }
+      volRef.current?.applyOptions({ visible: disp.volume })
+      bumpTick()
+    }, [rd, disp, theme, bumpTick])
+
     /* ------------------------------------------------------- seconds visible */
     React.useEffect(() => {
       chartRef.current?.applyOptions({
@@ -1038,25 +1298,45 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       const old = priceSeriesRef.current
       if (old) {
         try {
+          markersApiRef.current?.detach()
+        } catch {
+          /* plugin already gone */
+        }
+        markersApiRef.current = null
+        try {
           chart.removeSeries(old)
         } catch {
           /* already gone */
         }
       }
       linesRef.current.clear()
-      const t = THEME[themeRef.current]
-      const next = makePriceSeries(chart, chartType, t, digits, barsRef.current)
+      const next = makePriceSeries(
+        chart,
+        chartType,
+        colorsNow(),
+        digits,
+        barsRef.current,
+        () => barsRef.current,
+      )
       priceSeriesRef.current = next
       seriesTypeRef.current = chartType
       haRef.current = chartType === 'heikinashi' ? haBars(barsRef.current) : []
       if (barsRef.current.length) {
-        next.setData(priceData(barsRef.current, chartType) as never)
+        next.setData(priceData(barsRef.current, chartType, colorsNow()) as never)
         if (chartType === 'baseline') {
           next.applyOptions({
             baseValue: { type: 'price', price: barsRef.current[0].close },
           } as never)
         }
       }
+      if (chartType === 'points') {
+        markersApiRef.current = createSeriesMarkers(next as ISeriesApi<'Line'>, [])
+        syncMarkers()
+      }
+      // test hooks: expose the active price series to the E2E suite
+      const hooks = window as unknown as { __xauSeries?: unknown; __xauSeriesMarkers?: unknown }
+      hooks.__xauSeries = next
+      hooks.__xauSeriesMarkers = markersApiRef.current
       // recreate entry / TP / SL lines on the fresh series
       for (const l of wantedLinesRef.current.values()) {
         const line = next.createPriceLine({
@@ -1134,11 +1414,24 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           magnet,
           sessions,
           vprofile,
+          display: disp,
         }
         saveChartObjects(sessionId, objects)
       }, 400)
       return () => window.clearTimeout(t)
-    }, [sessionId, drawings, indicators, indParams, indColors, chartType, scaleMode, magnet, sessions, vprofile])
+    }, [
+      sessionId,
+      drawings,
+      indicators,
+      indParams,
+      indColors,
+      chartType,
+      scaleMode,
+      magnet,
+      sessions,
+      vprofile,
+      disp,
+    ])
 
     /* --------------------------------------------------------------- alerts */
     React.useEffect(() => {
@@ -1277,13 +1570,14 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         const pt = snapPt(raw)
         if (ONE_POINT_TOOLS.has(activeTool)) {
           pushDrawing({ id: newDrawingId(), tool: activeTool, points: [pt], color: colorRef.current })
+          if (!dispRef.current.keepTool) setTool('cursor')
           return
         }
         if (activeTool === 'text') {
           const d: Drawing = { id: newDrawingId(), tool: 'text', points: [pt], color: colorRef.current, text: '' }
           pushDrawing(d)
           setTextEdit({ id: d.id, value: '' })
-          setTool('cursor')
+          if (!dispRef.current.keepTool) setTool('cursor')
           return
         }
         if (activeTool === 'brush') {
@@ -1371,6 +1665,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
             const pts = g.pts ?? [g.from]
             if (pts.length >= 3) {
               pushDrawing({ id: newDrawingId(), tool: 'brush', points: pts, color: g.color })
+              if (!dispRef.current.keepTool) setTool('cursor')
             }
           } else if (raw) {
             const pt = snapPt(raw)
@@ -1379,6 +1674,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
             const dist = a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0
             if (dist > 4) {
               pushDrawing({ id: newDrawingId(), tool: g.tool, points: [g.from, pt], color: g.color })
+              if (!dispRef.current.keepTool) setTool('cursor')
             }
           }
         }
@@ -1491,6 +1787,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           setTool('cursor')
           setCtx(null)
           setIndSettings(null)
+          setDispOpen(false)
           return
         }
         if ((e.key === 'Delete' || e.key === 'Backspace') && selectedRef.current) {
@@ -1556,6 +1853,53 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
       persistTemplates(next)
     }
 
+    /* ------------------------------------------------------- chart settings */
+    /** Apply / remove the monochrome preset (snapshot → restore palette). */
+    const setMono = (on: boolean) =>
+      setDisp((d) =>
+        on
+          ? {
+              ...d,
+              mono: true,
+              priorPalette: {
+                upColor: d.upColor,
+                downColor: d.downColor,
+                bgColor: d.bgColor,
+                gridColor: d.gridColor,
+                volume: d.volume,
+              },
+              ...MONO_PALETTE,
+              volume: false,
+            }
+          : {
+              ...d,
+              mono: false,
+              upColor: d.priorPalette?.upColor,
+              downColor: d.priorPalette?.downColor,
+              bgColor: d.priorPalette?.bgColor,
+              gridColor: d.priorPalette?.gridColor,
+              volume: d.priorPalette?.volume ?? d.volume,
+              priorPalette: undefined,
+            },
+      )
+
+    /** Current value for a settings color input (resolved against the theme). */
+    const displayColor = (k: (typeof DISPLAY_COLOR_FIELDS)[number][0]): string => {
+      if (k === 'drawingColor') return disp.drawingColor ?? DRAWING_COLORS[0]
+      if (k === 'upColor') return rd.up
+      if (k === 'downColor') return rd.down
+      if (k === 'bgColor') return rd.bg
+      return rd.grid
+    }
+
+    const setDisplayColor = (k: (typeof DISPLAY_COLOR_FIELDS)[number][0], v: string) => {
+      setDisp((d) => ({ ...d, [k]: v }))
+      if (k === 'drawingColor') setColor(v)
+    }
+
+    const toggleDisplay = (k: (typeof DISPLAY_TOGGLE_FIELDS)[number][0]) =>
+      setDisp((d) => ({ ...d, [k]: !d[k] }))
+
     /* ------------------------------------------------------- imperative API */
     const pushLegendFromBar = React.useCallback((b: Candle, hovered: boolean) => {
       setLegend((prev) => {
@@ -1583,12 +1927,13 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           const vol = volRef.current
           if (!ps || !vol) return
           const type = chartTypeRef.current
-          ps.setData(priceData(bars, type) as never)
+          ps.setData(priceData(bars, type, colorsNow()) as never)
           if (type === 'baseline') {
             ps.applyOptions({
               baseValue: { type: 'price', price: bars.length ? bars[0].close : 0 },
             } as never)
           }
+          if (type === 'points') syncMarkers()
           vol.setData(histDataList(bars, themeRef.current))
           lastBarRef.current = bars.length ? bars[bars.length - 1] : null
           if (lastBarRef.current) pushLegendFromBar(lastBarRef.current, false)
@@ -1653,10 +1998,20 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
                 ha[ha.length - 1] = haOne(bar, ha[ha.length - 2] ?? null)
               }
               data = ha.length ? candleData(ha[ha.length - 1]) : candleData(bar)
+            } else if (type === 'hollow') {
+              data = hollowBar(bar, colorsNow())
+            } else if (type === 'columns') {
+              const c = colorsNow()
+              data = {
+                time: toTs(bar.time),
+                value: bar.close,
+                color: bar.close >= bar.open ? c.up : c.down,
+              }
             } else {
               data = type === 'candles' || type === 'bars' ? candleData(bar) : lineData(bar)
             }
             ps.update(data as never)
+            if (type === 'points') syncMarkers()
           }
           if (vol) vol.update(histData(bar, volColor(bar, themeRef.current)))
           pushLegendFromBar(bar, false)
@@ -2780,6 +3135,134 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           </>
         ) : null}
 
+        {/* chart settings dialog (CandleLab-style appearance) */}
+        {dispOpen ? (
+          <>
+            <div
+              data-chart-ui
+              className="fixed inset-0 z-40 bg-black/10 dark:bg-black/30"
+              onPointerDown={() => setDispOpen(false)}
+            />
+            <div
+              data-chart-ui
+              role="dialog"
+              aria-label="Chart settings"
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setDispOpen(false)
+                }
+              }}
+              className="fixed left-1/2 top-1/2 z-50 w-80 -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-lg border border-zinc-200 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
+            >
+              <div className="flex items-center justify-between border-b border-zinc-200 px-3 py-2 text-xs font-semibold text-zinc-700 dark:border-zinc-700 dark:text-zinc-200">
+                Chart settings
+                <button
+                  type="button"
+                  title="Close chart settings"
+                  aria-label="Close chart settings"
+                  onClick={() => setDispOpen(false)}
+                  className="flex h-4 w-4 items-center justify-center rounded text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                >
+                  <svg viewBox="0 0 24 24" className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={2.5} strokeLinecap="round">
+                    <path d="M6 6l12 12M18 6L6 18" />
+                  </svg>
+                </button>
+              </div>
+              <div className="space-y-2 px-3 py-3 text-xs">
+                <label className="flex items-center justify-between gap-3">
+                  <span className="text-zinc-600 dark:text-zinc-300">Monochrome chart</span>
+                  <input
+                    type="checkbox"
+                    data-chart-ui
+                    aria-label="Monochrome chart"
+                    checked={disp.mono}
+                    onChange={(e) => setMono(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-blue-600"
+                  />
+                </label>
+                <div className="h-px bg-zinc-200 dark:bg-zinc-700" />
+                {DISPLAY_COLOR_FIELDS.map(([k, label]) => (
+                  <label key={k} className="flex items-center justify-between gap-3">
+                    <span className="text-zinc-600 dark:text-zinc-300">{label}</span>
+                    <input
+                      type="color"
+                      data-chart-ui
+                      aria-label={label}
+                      value={displayColor(k)}
+                      onChange={(e) => setDisplayColor(k, e.target.value)}
+                      className="h-5 w-10 cursor-pointer rounded border border-zinc-300 bg-white p-0 dark:border-zinc-600 dark:bg-zinc-800"
+                    />
+                  </label>
+                ))}
+                <div className="h-px bg-zinc-200 dark:bg-zinc-700" />
+                {DISPLAY_TOGGLE_FIELDS.map(([k, label]) => (
+                  <label key={k} className="flex items-center justify-between gap-3">
+                    <span className="text-zinc-600 dark:text-zinc-300">{label}</span>
+                    <input
+                      type="checkbox"
+                      data-chart-ui
+                      aria-label={label}
+                      checked={disp[k]}
+                      onChange={() => toggleDisplay(k)}
+                      className="h-3.5 w-3.5 accent-blue-600"
+                    />
+                  </label>
+                ))}
+                <div className="flex items-center justify-between gap-3 pt-0.5">
+                  <span className="text-zinc-600 dark:text-zinc-300">Snapping</span>
+                  <select
+                    data-chart-ui
+                    aria-label="Snapping"
+                    value={magnet ? 'on' : 'off'}
+                    onChange={(e) => setMagnet(e.target.value === 'on')}
+                    className="rounded border border-zinc-300 bg-white px-1.5 py-1 text-xs text-zinc-800 outline-none focus:border-blue-500 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100"
+                  >
+                    <option value="off">Off</option>
+                    <option value="on">Snap to OHLC</option>
+                  </select>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-zinc-600 dark:text-zinc-300">Price scale</span>
+                  <select
+                    data-chart-ui
+                    aria-label="Price scale mode"
+                    value={scaleMode}
+                    onChange={(e) => setScaleMode(e.target.value as ScaleMode)}
+                    className="rounded border border-zinc-300 bg-white px-1.5 py-1 text-xs text-zinc-800 outline-none focus:border-blue-500 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100"
+                  >
+                    {(Object.keys(SCALE_LABELS) as ScaleMode[]).map((m) => (
+                      <option key={m} value={m}>
+                        {SCALE_LABELS[m]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="flex items-center justify-between border-t border-zinc-200 px-3 py-2 dark:border-zinc-700">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDisp({ ...DEFAULT_DISPLAY })
+                    setColor(DRAWING_COLORS[0])
+                  }}
+                  className="text-xs text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                >
+                  Restore defaults
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDispOpen(false)}
+                  className="rounded bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-500"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          </>
+        ) : null}
+
         <ChartToolbar
           tool={tool}
           onTool={setTool}
@@ -2800,7 +3283,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
           scaleMode={scaleMode}
           onScaleMode={setScaleMode}
           onFit={fitChart}
-          onRange={setRange}
+          onSettings={() => setDispOpen(true)}
           onScreenshot={screenshot}
           magnet={magnet}
           onToggleMagnet={() => setMagnet((m) => !m)}
@@ -2817,7 +3300,7 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
         />
         </div>
 
-        {/* status bar — sits below the time axis (TradingView style) */}
+        {/* footer bar — quick ranges, scale modes, UTC clock (CandleLab) */}
         <div
           className={cn(
             'chart-status flex h-5 shrink-0 items-center justify-between border-t px-2 text-[10px] backdrop-blur',
@@ -2825,18 +3308,72 @@ export const TradingChart = React.forwardRef<ChartHandle, TradingChartProps>(
             'dark:border-zinc-700/60 dark:bg-zinc-900/85 dark:text-zinc-400',
           )}
         >
-          <span className="tabular-nums">
-            {fmtStamp(legend?.time ?? lastBarRef.current?.time ?? 0)} UTC
-          </span>
-          <span className="flex items-center gap-2 tabular-nums">
-            <span>{barsRef.current.length.toLocaleString('en-US')} bars</span>
-            <span className="opacity-40">·</span>
-            <span>{tfLabel}</span>
-            <span className="opacity-40">·</span>
-            <span>{symbol}</span>
-            <span className="rounded bg-amber-500/15 px-1 py-px font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
+          <span className="flex items-center gap-2 overflow-hidden tabular-nums">
+            <span className="shrink-0">
+              {fmtStamp(legend?.time ?? lastBarRef.current?.time ?? 0)} UTC
+            </span>
+            <span className="shrink-0 opacity-40">·</span>
+            <span className="flex shrink-0 items-center gap-0.5" data-chart-ui>
+              {FOOTER_RANGES.map((r) => (
+                <button
+                  key={r.title}
+                  type="button"
+                  title={r.title}
+                  onClick={() => setRange(r.days)}
+                  className="rounded px-1 font-bold hover:bg-zinc-200 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                >
+                  {r.label}
+                </button>
+              ))}
+            </span>
+            <span className="shrink-0 opacity-40">·</span>
+            <span className="shrink-0">
+              {barsRef.current.length.toLocaleString('en-US')} bars
+            </span>
+            <span className="shrink-0 opacity-40">·</span>
+            <span className="shrink-0">{tfLabel}</span>
+            <span className="shrink-0 opacity-40">·</span>
+            <span className="shrink-0">{symbol}</span>
+            <span className="shrink-0 rounded bg-amber-500/15 px-1 py-px font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
               replay
             </span>
+          </span>
+          <span className="flex shrink-0 items-center gap-1.5 tabular-nums" data-chart-ui>
+            <button
+              type="button"
+              title="Scale percent"
+              onClick={() => setScaleMode('percent')}
+              className={cn(
+                'rounded px-1 font-bold hover:bg-zinc-200 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-100',
+                scaleMode === 'percent' && 'bg-blue-500/15 text-blue-600 dark:text-blue-400',
+              )}
+            >
+              %
+            </button>
+            <button
+              type="button"
+              title="Scale log"
+              onClick={() => setScaleMode('log')}
+              className={cn(
+                'rounded px-1 font-bold hover:bg-zinc-200 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-100',
+                scaleMode === 'log' && 'bg-blue-500/15 text-blue-600 dark:text-blue-400',
+              )}
+            >
+              Log
+            </button>
+            <button
+              type="button"
+              title="Scale auto"
+              onClick={() => setScaleMode('normal')}
+              className={cn(
+                'rounded px-1 font-bold hover:bg-zinc-200 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-100',
+                scaleMode === 'normal' && 'bg-blue-500/15 text-blue-600 dark:text-blue-400',
+              )}
+            >
+              Auto
+            </button>
+            <span className="opacity-40">·</span>
+            <UtcClock />
           </span>
         </div>
       </div>

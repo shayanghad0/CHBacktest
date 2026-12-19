@@ -3,7 +3,8 @@
 /**
  * TradingView-style chart controls:
  *  - left floating strip: drawing tools, color palette, undo / delete / clear
- *  - top-right cluster: chart type, indicators, price-scale mode, fit, camera
+ *  - top-right cluster: chart type, indicators, price-scale mode, settings, fit, camera
+ *  - quick range / scale / clock controls live in the footer (TradingChart)
  */
 
 import * as React from 'react'
@@ -233,8 +234,8 @@ export interface ChartToolbarProps {
   scaleMode: ScaleMode
   onScaleMode: (m: ScaleMode) => void
   onFit: () => void
-  /** Quick time-range buttons: `null` fits everything, N = visible days. */
-  onRange?: (days: number | null) => void
+  /** Opens the chart settings dialog. */
+  onSettings: () => void
   onScreenshot: () => void
   magnet: boolean
   onToggleMagnet: () => void
@@ -274,7 +275,7 @@ export function ChartToolbar(props: ChartToolbarProps) {
     scaleMode,
     onScaleMode,
     onFit,
-    onRange,
+    onSettings,
     onScreenshot,
     magnet,
     onToggleMagnet,
@@ -360,30 +361,6 @@ export function ChartToolbar(props: ChartToolbarProps) {
 
       {/* ---------------------------------------------- top control bar (TV) */}
       <div className="chart-topbar absolute inset-x-0 top-0 z-20 flex h-9 items-center gap-0.5 border-b border-zinc-200/70 bg-white/85 px-1.5 backdrop-blur dark:border-zinc-700/60 dark:bg-zinc-900/85">
-        {/* quick time-range buttons (TradingView) */}
-        <div className="flex items-center gap-0.5">
-          <ToolBtn
-            title="Range 1D"
-            onClick={() => onRange?.(1)}
-            className="w-auto px-1.5 text-[11px] font-bold"
-          >
-            1D
-          </ToolBtn>
-          <ToolBtn
-            title="Range 2D"
-            onClick={() => onRange?.(2)}
-            className="w-auto px-1.5 text-[11px] font-bold"
-          >
-            2D
-          </ToolBtn>
-          <ToolBtn
-            title="Range All"
-            onClick={() => onRange?.(null)}
-            className="w-auto px-1.5 text-[11px] font-bold"
-          >
-            All
-          </ToolBtn>
-        </div>
         <div className="flex-1" />
         <ToolBtn title="Undo last drawing (Ctrl+Z)" onClick={onUndo}>
           <Ico>
@@ -444,6 +421,12 @@ export function ChartToolbar(props: ChartToolbarProps) {
             </text>
           </svg>,
         )}
+        <ToolBtn title="Chart settings" onClick={onSettings}>
+          <Ico>
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </Ico>
+        </ToolBtn>
         <ToolBtn title="Magnet — snap drawings to OHLC" active={magnet} onClick={onToggleMagnet}>
           <Ico>
             <path d="M6 4v8a6 6 0 0012 0V4h-4v8a2 2 0 01-4 0V4z" />
